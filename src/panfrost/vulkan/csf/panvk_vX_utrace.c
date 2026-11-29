@@ -175,12 +175,7 @@ panvk_utrace_capture_data(struct u_trace *ut, void *cs, void *dst_buffer,
 static uint32_t
 get_utrace_clone_mem_size(const struct panvk_device *dev)
 {
-   const struct panvk_physical_device *pdev =
-      to_panvk_physical_device(dev->vk.physical);
-   const bool small = pan_kmod_dev_is_kbase(pdev->kmod.dev) &&
-                      !os_get_option("MESA_GPU_TRACES");
-   return debug_get_num_option("PANVK_UTRACE_CLONE_MEM_SIZE",
-                               small ? 0x10000 : 0xa00000);
+   return debug_get_num_option("PANVK_UTRACE_CLONE_MEM_SIZE", 0xa00000);
 }
 
 VkResult
