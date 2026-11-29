@@ -811,6 +811,20 @@ panvk_GetPhysicalDeviceMemoryProperties2(
          p->heapBudget[0] = vk_physical_device_heap_budget_from_system(
             &physical_device->vk, 0.9f, heap_size, used);
 
+         static int64_t headroom_mb = -1;
+         if (p_atomic_read(&headroom_mb) < 0) {
+            p_atomic_set(&headroom_mb,
+                         MAX2(debug_get_num_option(
+                                 "PANVK_MEM_BUDGET_HEADROOM_MB", 0), 0));
+         }
+         if (p_atomic_read(&headroom_mb) > 0) {
+            const uint64_t floor =
+               MIN2(heap_size, p->heapUsage[0] +
+                                  (uint64_t)p_atomic_read(&headroom_mb) *
+                                     1024 * 1024);
+            p->heapBudget[0] = MAX2(p->heapBudget[0], floor);
+         }
+
          /* From the Vulkan 1.3.278 spec:
           *
           *    "The heapBudget and heapUsage values must be zero for array

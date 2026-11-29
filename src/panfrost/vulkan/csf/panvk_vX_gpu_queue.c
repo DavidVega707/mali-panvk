@@ -829,10 +829,33 @@ init_tiler(struct panvk_gpu_queue *queue)
    }
 
    if (pan_kmod_dev_is_kbase(dev->kmod.dev)) {
+      static uint32_t init_v, max_v;
+      if (!p_atomic_read(&max_v)) {
+         uint32_t i = MIN2(phys_dev->csf.tiler.initial_chunks, 4);
+         uint32_t m = MAX2(phys_dev->csf.tiler.max_chunks, 200);
+         const char *e = os_get_option("PANVK_KBASE_HEAP_CHUNKS");
+         if (e && e[0]) {
+            char *end;
+            unsigned long v = strtoul(e, &end, 10);
+            if (v >= 1 && v <= 1024)
+               i = v;
+            if (*end == ',') {
+               v = strtoul(end + 1, NULL, 10);
+               if (v >= 8 && v <= 4096)
+                  m = v;
+            }
+         }
+         i = MIN2(i, m);
+         p_atomic_set(&init_v, i);
+         p_atomic_set(&max_v, m);
+         mesa_logi("kbase: tiler heaps %u initial / %u max chunks of %u KiB",
+                   i, m, phys_dev->csf.tiler.chunk_size / 1024);
+      }
+
       uint64_t first_chunk;
       if (!pan_kmod_kbase_csf_tiler_heap_create(
-             dev->kmod.dev, tiler_heap->chunk_size, phys_dev->csf.tiler.initial_chunks,
-             phys_dev->csf.tiler.max_chunks, 65535, &tiler_heap->context.dev_addr,
+             dev->kmod.dev, tiler_heap->chunk_size, p_atomic_read(&init_v),
+             p_atomic_read(&max_v), 65535, &tiler_heap->context.dev_addr,
              &first_chunk)) {
          result = panvk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
                                "Failed to create a tiler heap context");
