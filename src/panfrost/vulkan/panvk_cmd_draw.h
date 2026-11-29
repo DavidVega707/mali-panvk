@@ -135,6 +135,42 @@ struct panvk_rendering_state {
 #endif
 };
 
+struct panvk_draw_info {
+   struct {
+      uint64_t buffer_dev_addr;
+      uint64_t buffer_size;
+      uint32_t index_size;
+      uint32_t offset;
+      bool restart_enable;
+   } index;
+
+   struct {
+#if PAN_ARCH < 9
+      int32_t raw_offset;
+#endif
+      int32_t base;
+      uint32_t count;
+   } vertex;
+
+   struct {
+      int32_t base;
+      uint32_t count;
+   } instance;
+
+   struct {
+      uint64_t buffer_dev_addr;
+      uint64_t count_buffer_dev_addr;
+      uint32_t draw_count;
+      uint32_t stride;
+   } indirect;
+
+   enum mesa_prim prim;
+
+#if PAN_ARCH < 9
+   uint32_t layer_id;
+#endif
+};
+
 enum panvk_cmd_graphics_dirty_state {
    PANVK_CMD_GRAPHICS_DIRTY_BASE_INSTANCE,
    PANVK_CMD_GRAPHICS_DIRTY_VS,
@@ -254,6 +290,17 @@ struct panvk_cmd_graphics_state {
    struct {
       const struct panvk_shader *tcs;
       const struct panvk_shader *tes;
+      uint32_t arena_off;
+      bool arena_dirty;
+#if PAN_ARCH >= 10
+      struct {
+         bool active;
+         struct panvk_draw_info draw;
+         struct vk_dynamic_graphics_state dyn;
+         struct vk_vertex_input_state vi;
+         struct vk_sample_locations_state sl;
+      } coalesce;
+#endif
    } tess;
 
    /* VK_EXT_transform_feedback, captured from the geometry shader emulation. The write offsets
@@ -591,42 +638,6 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
 
 void panvk_per_arch(cmd_select_tile_size)(struct panvk_cmd_buffer *cmdbuf);
 
-struct panvk_draw_info {
-   struct {
-      uint64_t buffer_dev_addr;
-      uint64_t buffer_size;
-      uint32_t index_size;
-      uint32_t offset;
-      bool restart_enable;
-   } index;
-
-   struct {
-#if PAN_ARCH < 9
-      int32_t raw_offset;
-#endif
-      int32_t base;
-      uint32_t count;
-   } vertex;
-
-   struct {
-      int32_t base;
-      uint32_t count;
-   } instance;
-
-   struct {
-      uint64_t buffer_dev_addr;
-      uint64_t count_buffer_dev_addr;
-      uint32_t draw_count;
-      uint32_t stride;
-   } indirect;
-
-   enum mesa_prim prim;
-
-#if PAN_ARCH < 9
-   uint32_t layer_id;
-#endif
-};
-
 #define panvk_draw_info_index(__cmdbuf, __offset) {                            \
    .buffer_dev_addr = (__cmdbuf)->state.gfx.ib.dev_addr,                       \
    .buffer_size = (__cmdbuf)->state.gfx.ib.size,                               \
@@ -681,7 +692,8 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
 static inline uint32_t
 color_attachment_written_mask(
    const struct panvk_shader_variant *fs,
-   const struct vk_color_attachment_location_state *cal)
+   const struct vk_color_attachment_location_state *cal,
+   const struct vk_color_blend_state *cb)
 {
    uint32_t written_by_shader =
       (fs->info.outputs_written >> FRAG_RESULT_DATA0) & BITFIELD_MASK(8);
@@ -689,6 +701,10 @@ color_attachment_written_mask(
 
    for (uint32_t i = 0; i < MAX_RTS; i++) {
       if (cal->color_map[i] == MESA_VK_ATTACHMENT_UNUSED)
+         continue;
+
+      if (!(cb->color_write_enables & BITFIELD_BIT(i)) ||
+          !cb->attachments[i].write_mask)
          continue;
 
       uint32_t shader_rt = cal->color_map[i];
@@ -764,6 +780,14 @@ void panvk_per_arch(cmd_draw_volume)(struct vk_command_buffer *cmd,
                                      struct vk_meta_device *meta,
                                      const struct vk_meta_rect *rect,
                                      uint32_t layer_count);
+
+void panvk_per_arch(flush_tess_coalesce)(struct panvk_cmd_buffer *cmdbuf);
+#else
+static inline void
+panvk_per_arch(flush_tess_coalesce)(struct panvk_cmd_buffer *cmdbuf)
+{
+   (void)cmdbuf;
+}
 #endif
 
 #endif

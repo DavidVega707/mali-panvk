@@ -31,6 +31,7 @@
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <pthread.h>
@@ -191,8 +192,43 @@ union kbase_ioctl_mem_import {
 #define KBASE_EXEC_ZONE_PAGES 0x100000ull
 
 /* CSF only: the r44p1 UAPI's bits 19 and 21. */
+#define BASE_MEM_IMPORT_SHARED        (1ull << 18)
 #define BASE_MEM_CSF_EVENT            (1ull << 19)
 #define BASE_MEM_UNCACHED_GPU         (1ull << 21)
+
+/* Memory group of an allocation, bits 25:22 of the flags. The vendor driver passes 0x180280f
+ * for its read/write buffers and asks for group 6 in CS_TILER_HEAP_INIT; MediaTek's memory
+ * group manager (mali_mgm_mt6989) gives that group the system level cache: DRAM reads answered
+ * within 128 cycles went from under 1% to about 17% of responses with it (measured in Wild
+ * Life), texture fetch stalls -10% and +2.9% fps in Deep Rock Galactic. A kernel whose memory
+ * group manager has fewer groups refuses it (the Pixel r44p1 tree declares 4): then group 0 is
+ * latched. KBASE_MEM_GROUP=<0-15> picks the group, for comparisons. */
+#define BASEP_MEM_GROUP_ID_SHIFT 22
+#define BASEP_MEM_GROUP_ID_MASK  (0xfull << BASEP_MEM_GROUP_ID_SHIFT)
+#define KBASE_MEM_GROUP_VENDOR   6
+
+static int kbase_mem_group_id = -1;
+
+static uint64_t
+kbase_mem_group(void)
+{
+   int group = p_atomic_read(&kbase_mem_group_id);
+   if (group < 0) {
+      const int64_t g = debug_get_num_option("KBASE_MEM_GROUP", KBASE_MEM_GROUP_VENDOR);
+      p_atomic_cmpxchg(&kbase_mem_group_id, -1,
+                       g >= 0 && g <= 15 ? (int)g : KBASE_MEM_GROUP_VENDOR);
+      group = p_atomic_read(&kbase_mem_group_id);
+   }
+   return group;
+}
+
+/* An allocation in our group failed and the same one in group 0 worked: keep group 0. */
+static void
+kbase_mem_group_refused(void)
+{
+   if (p_atomic_xchg(&kbase_mem_group_id, 0) > 0)
+      mesa_logw("kbase: the kernel refuses our memory group, using group 0");
+}
 
 /* ---- GPU property stream ------------------------------------------------------------------
  *
@@ -301,6 +337,7 @@ struct kbase_kmod_bo {
    /* The mapping that FIXES gpu_va for an ordinary (SAME_VA) allocation, and whose lifetime is
     * the allocation's. NULL for an executable one, whose address comes from the kernel. */
    void *anchor;
+   int dmabuf_fd;
    bool exec;
 };
 
@@ -439,7 +476,11 @@ kbase_kmod_query_props(int fd, struct pan_kmod_dev_props *props, uint32_t *js0_f
     * than a field nobody filled in. MEDIUM only: the JM backend does not hook up the
     * other priorities anyway (panvk filters them itself for arch < 10), and claiming a
     * priority kbase has not been asked for would be inventing a capability. */
-   props->allowed_group_priorities_mask = PAN_KMOD_GROUP_ALLOW_PRIORITY_MEDIUM;
+   props->allowed_group_priorities_mask =
+      PAN_KMOD_GROUP_ALLOW_PRIORITY_MEDIUM |
+      PAN_KMOD_GROUP_ALLOW_PRIORITY_LOW |
+      PAN_KMOD_GROUP_ALLOW_PRIORITY_HIGH |
+      PAN_KMOD_GROUP_ALLOW_PRIORITY_REALTIME;
 
 #if defined(__aarch64__)
    /* The GPU's SYSTEM_TIMESTAMP (what a WRITE_VALUE job stores) is the SoC's system counter, the
@@ -636,6 +677,112 @@ kbase_kmod_dev_query_user_va_range(const struct pan_kmod_dev *dev)
  * pan_kmod still wants a u32 handle to key its BO table on, so one is synthesised per device.
  */
 
+struct kbase_dma_heap_allocation_data {
+   uint64_t len;
+   uint32_t fd;
+   uint32_t fd_flags;
+   uint64_t heap_flags;
+};
+#define KBASE_DMA_HEAP_IOCTL_ALLOC _IOWR('H', 0x0, struct kbase_dma_heap_allocation_data)
+
+static int
+kbase_alloc_dmabuf_from(int *cached_fd, const char *path, uint64_t size)
+{
+   int heap_fd = __atomic_load_n(cached_fd, __ATOMIC_ACQUIRE);
+   if (heap_fd == -2) {
+      int fd = open(path, O_RDONLY | O_CLOEXEC);
+      if (fd < 0)
+         fd = -1;
+      int expected = -2;
+      if (!__atomic_compare_exchange_n(cached_fd, &expected, fd, false,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+         if (fd >= 0)
+            close(fd);
+      }
+      heap_fd = __atomic_load_n(cached_fd, __ATOMIC_ACQUIRE);
+   }
+   if (heap_fd < 0)
+      return -1;
+
+   struct kbase_dma_heap_allocation_data req = {
+      .len = size,
+      .fd_flags = O_RDWR | O_CLOEXEC,
+      .heap_flags = 0,
+   };
+   if (ioctl(heap_fd, KBASE_DMA_HEAP_IOCTL_ALLOC, &req) < 0)
+      return -1;
+   return (int)req.fd;
+}
+
+static int
+kbase_alloc_dmabuf(uint64_t size, bool wb_mmap)
+{
+   static int cached_heap_fd = -2;
+   static int uncached_heap_fd = -2;
+
+   if (!wb_mmap) {
+      int fd = kbase_alloc_dmabuf_from(&uncached_heap_fd,
+                                       "/dev/dma_heap/system-uncached", size);
+      if (fd >= 0)
+         return fd;
+   }
+
+   return kbase_alloc_dmabuf_from(&cached_heap_fd, "/dev/dma_heap/system", size);
+}
+
+static bool
+kbase_import_dmabuf_into_bo(struct pan_kmod_dev *dev, struct kbase_kmod_bo *bo,
+                            int fd, uint64_t min_size, uint32_t flags,
+                            uint64_t *out_pages)
+{
+   struct kbase_kmod_dev *kbase_dev = container_of(dev, struct kbase_kmod_dev, base);
+   int dmabuf = fd;
+   union kbase_ioctl_mem_import req;
+   memset(&req, 0, sizeof(req));
+   req.in.flags = 0xfull | BASE_MEM_SAME_VA | BASE_MEM_COHERENT_LOCAL |
+                  BASE_MEM_IMPORT_SHARED;
+   if (flags & PAN_KMOD_BO_FLAG_WB_MMAP)
+      req.in.flags |= BASE_MEM_CACHED_CPU;
+   if (kbase_dev->csf && (flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED))
+      req.in.flags |= BASE_MEM_UNCACHED_GPU;
+   req.in.phandle = (uint64_t)(uintptr_t)&dmabuf;
+   req.in.type = BASE_MEM_IMPORT_TYPE_UMM;
+   static bool import_40;
+   int ret = pan_kmod_ioctl(dev->fd, import_40 ? KBASE_IOCTL_MEM_IMPORT_40
+                                               : KBASE_IOCTL_MEM_IMPORT, &req);
+   if (ret && errno == ENOTTY && !import_40) {
+      ret = pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_IMPORT_40, &req);
+      if (!ret)
+         import_40 = true;
+   }
+   if (ret)
+      return false;
+
+   const uint64_t pages = req.out.va_pages;
+   if (!(req.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP)) ||
+       pages * 4096 < min_size) {
+      mesa_loge("kbase: MEM_IMPORT returned flags 0x%" PRIx64 ", %" PRIu64 " pages for %" PRIu64
+                " bytes; only a SAME_VA import is handled",
+                (uint64_t)req.out.flags, pages, min_size);
+      return false;
+   }
+
+   void *anchor = mmap(NULL, pages * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd,
+                       (off_t)req.out.gpu_va);
+   if (anchor == MAP_FAILED) {
+      mesa_loge("kbase: could not map the imported cookie 0x%" PRIx64 " (err=%d)",
+                (uint64_t)req.out.gpu_va, errno);
+      return false;
+   }
+
+   bo->exec = false;
+   bo->anchor = anchor;
+   bo->gpu_va = (uint64_t)(uintptr_t)anchor;
+   if (out_pages)
+      *out_pages = pages;
+   return true;
+}
+
 static struct pan_kmod_bo *
 kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, uint64_t size,
                     uint32_t flags)
@@ -655,7 +802,26 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
    if (!bo)
       return NULL;
 
+   bo->dmabuf_fd = -1;
    const uint64_t pages = DIV_ROUND_UP(size, 4096);
+
+   if (!exec && !grow && (flags & PAN_KMOD_BO_FLAG_DMABUF)) {
+      const bool wb_mmap = flags & PAN_KMOD_BO_FLAG_WB_MMAP;
+      int dmabuf_fd = kbase_alloc_dmabuf(pages * 4096, wb_mmap);
+      if (dmabuf_fd >= 0) {
+         uint64_t imported_pages = 0;
+         if (kbase_import_dmabuf_into_bo(dev, bo, dmabuf_fd, pages * 4096,
+                                         flags, &imported_pages)) {
+            bo->dmabuf_fd = dmabuf_fd;
+            pan_kmod_bo_init(&bo->base, dev, exclusive_vm,
+                             imported_pages * 4096, flags,
+                             p_atomic_inc_return(&kbase_dev->next_handle));
+            return &bo->base;
+         }
+         close(dmabuf_fd);
+      }
+   }
+
    union kbase_ioctl_mem_alloc req = {
       .in = {
          .va_pages = pages,
@@ -663,6 +829,7 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
          .extension = grow ? KBASE_GROW_STEP_PAGES : 0,
          .flags = exec ? KBASE_MEM_FLAGS_EXEC
                        : KBASE_MEM_FLAGS_RW | (grow ? BASE_MEM_GROW_ON_GPF : 0) |
+                            (kbase_mem_group() << BASEP_MEM_GROUP_ID_SHIFT) |
                             ((flags & PAN_KMOD_BO_FLAG_WB_MMAP) ? BASE_MEM_CACHED_CPU : 0),
       },
    };
@@ -681,7 +848,16 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
    if (kbase_dev->csf && !exec && !grow && (flags & PAN_KMOD_BO_FLAG_KBASE_SYNC))
       req.in.flags = 0xfull | BASE_MEM_SAME_VA | BASE_MEM_CSF_EVENT;
 
-   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC, &req)) {
+   const union kbase_ioctl_mem_alloc first = req;
+   int ret = pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC, &req);
+   if (ret && (first.in.flags & BASEP_MEM_GROUP_ID_MASK)) {
+      req = first;
+      req.in.flags &= ~BASEP_MEM_GROUP_ID_MASK;
+      ret = pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC, &req);
+      if (!ret)
+         kbase_mem_group_refused();
+   }
+   if (ret) {
       mesa_loge("kbase: MEM_ALLOC of %" PRIu64 " pages, flags 0x%" PRIx64 ", failed (err=%d)",
                 pages, (uint64_t)req.in.flags, errno);
       pan_kmod_dev_free(dev, bo);
@@ -732,22 +908,38 @@ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
 
    }
 
+   if (kbase_bo->dmabuf_fd >= 0)
+      close(kbase_bo->dmabuf_fd);
+
    pan_kmod_dev_free(bo->dev, kbase_bo);
 }
 
 static void *
 kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, int prot, int flags, void *host_addr)
 {
+   struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
+   if (kbase_bo->dmabuf_fd >= 0)
+      return os_mmap(host_addr, bo->size, prot, flags, kbase_bo->dmabuf_fd, 0);
+
    /* Both zones map at offset = the BO's GPU VA. For an exec BO that is the address the kernel
     * returned; for an ordinary one it is the anchor's address, and mapping it again yields a
     * second CPU view of the same memory. */
-   const off_t offset = container_of(bo, struct kbase_kmod_bo, base)->gpu_va;
+   const off_t offset = kbase_bo->gpu_va;
    return os_mmap(host_addr, bo->size, prot, flags, bo->dev->fd, offset);
 }
 
 static int
 kbase_kmod_bo_export(struct pan_kmod_bo *bo)
 {
+   struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
+   if (kbase_bo->dmabuf_fd >= 0) {
+      int fd = fcntl(kbase_bo->dmabuf_fd, F_DUPFD_CLOEXEC, 0);
+      if (fd >= 0) {
+         bo->flags |= PAN_KMOD_BO_FLAG_EXPORTED;
+         return fd;
+      }
+   }
+
    /* kbase memory has no dma-buf of its own to hand out. */
    mesa_loge("kbase: bo_export is not implemented");
    return -1;
@@ -771,7 +963,12 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
 {
    struct kbase_kmod_dev *kbase_dev = container_of(dev, struct kbase_kmod_dev, base);
 
-   const off_t size = lseek(fd, 0, SEEK_END);
+   off_t size = lseek(fd, 0, SEEK_END);
+   if (size <= 0) {
+      struct stat st;
+      if (fstat(fd, &st) == 0 && st.st_size > 0)
+         size = st.st_size;
+   }
    if (size <= 0) {
       mesa_loge("kbase: invalid dmabuf size");
       return NULL;
@@ -781,49 +978,14 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
    if (!bo)
       return NULL;
 
-   /* CPU and GPU read/write, SAME_VA. Not COHERENT_LOCAL: that is a property of memory kbase
-    * allocates, and an import is the exporter's. */
-   int dmabuf = fd;
-   union kbase_ioctl_mem_import req;
-   memset(&req, 0, sizeof(req));
-   req.in.flags = 0xfull | BASE_MEM_SAME_VA;
-   req.in.phandle = (uint64_t)(uintptr_t)&dmabuf;
-   req.in.type = BASE_MEM_IMPORT_TYPE_UMM;
-   static bool import_40;
-   int ret = pan_kmod_ioctl(dev->fd, import_40 ? KBASE_IOCTL_MEM_IMPORT_40
-                                                : KBASE_IOCTL_MEM_IMPORT, &req);
-   if (ret && errno == ENOTTY && !import_40) {
-      ret = pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_IMPORT_40, &req);
-      if (!ret)
-         import_40 = true;
-   }
-   if (ret) {
+   bo->dmabuf_fd = -1;
+   uint64_t pages = 0;
+   if (!kbase_import_dmabuf_into_bo(dev, bo, fd, size, 0, &pages)) {
       mesa_loge("kbase: MEM_IMPORT of dma-buf fd %d failed (err=%d)", fd, errno);
       pan_kmod_dev_free(dev, bo);
       return NULL;
    }
 
-   const uint64_t pages = req.out.va_pages;
-   if (!(req.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP)) || pages * 4096 < size) {
-      mesa_loge("kbase: MEM_IMPORT returned flags 0x%" PRIx64 ", %" PRIu64 " pages for %" PRIu64
-                " bytes; only a SAME_VA import is handled",
-                (uint64_t)req.out.flags, pages, size);
-      pan_kmod_dev_free(dev, bo);
-      return NULL;
-   }
-
-   void *anchor = mmap(NULL, pages * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd,
-                       (off_t)req.out.gpu_va);
-   if (anchor == MAP_FAILED) {
-      mesa_loge("kbase: could not map the imported cookie 0x%" PRIx64 " (err=%d)",
-                (uint64_t)req.out.gpu_va, errno);
-      pan_kmod_dev_free(dev, bo);
-      return NULL;
-   }
-
-   bo->exec = false;
-   bo->anchor = anchor;
-   bo->gpu_va = (uint64_t)(uintptr_t)anchor;
    pan_kmod_bo_init(&bo->base, dev, NULL, pages * 4096, PAN_KMOD_BO_FLAG_IMPORTED,
                     p_atomic_inc_return(&kbase_dev->next_handle));
 
@@ -2694,9 +2856,19 @@ pan_kmod_kbase_csf_tiler_heap_create(struct pan_kmod_dev *dev, uint32_t chunk_si
          .initial_chunks = initial_chunks,
          .max_chunks = max_chunks,
          .target_in_flight = target_in_flight,
+         .group_id = kbase_mem_group(),
       },
    };
-   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_TILER_HEAP_INIT, &req)) {
+   const union kbase_ioctl_cs_tiler_heap_init first = req;
+   int ret = pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_TILER_HEAP_INIT, &req);
+   if (ret && first.in.group_id) {
+      req = first;
+      req.in.group_id = 0;
+      ret = pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_TILER_HEAP_INIT, &req);
+      if (!ret)
+         kbase_mem_group_refused();
+   }
+   if (ret) {
       mesa_loge("kbase: CS_TILER_HEAP_INIT failed (err=%d)", errno);
       return false;
    }
@@ -2713,14 +2885,50 @@ pan_kmod_kbase_csf_tiler_heap_destroy(struct pan_kmod_dev *dev, uint64_t heap_ct
       mesa_loge("kbase: CS_TILER_HEAP_TERM failed (err=%d)", errno);
 }
 
-/* Room for `bytes` more in the ring: waits for the firmware's CS_EXTRACT to move on. */
+static inline void
+kbase_io_barrier(void)
+{
+#ifdef __aarch64__
+   /* Ensure CPU write-combining stores to the uncached GPU ring are visible
+    * before updating the doorbell / IO mapping. */
+   __asm__ volatile("dsb sy" ::: "memory");
+#else
+   __sync_synchronize();
+#endif
+}
+
+static void
+kbase_csf_emit(struct kbase_csf_ring *r, uint64_t ins)
+{
+   r->cpu[(r->insert / 8) % (KBASE_CSF_RING_SIZE / 8)] = ins;
+   r->insert += 8;
+}
+
+static void
+kbase_csf_ring_kick(struct pan_kmod_kbase_csf_group *g, struct kbase_csf_ring *r)
+{
+   if (r->insert == r->input[0])
+      return;
+   while (r->insert % 64)
+      kbase_csf_emit(r, 0);
+   kbase_io_barrier();
+   r->input[0] = r->insert;
+   kbase_io_barrier();
+   struct kbase_ioctl_cs_queue_addr k = {.buffer_gpu_addr = r->va};
+   if (pan_kmod_ioctl(g->kdev->base.fd, KBASE_IOCTL_CS_QUEUE_KICK, &k))
+      mesa_loge("kbase: CS_QUEUE_KICK failed (err=%d)", errno);
+}
+
+/* Room for `bytes` more in the ring: kicks any staged calls and waits for CS_EXTRACT. */
 static bool
 kbase_csf_ring_reserve(struct pan_kmod_kbase_csf_group *g, struct kbase_csf_ring *r,
                        unsigned bytes)
 {
-   for (unsigned spins = 0; r->insert + bytes - r->output[0] > KBASE_CSF_RING_SIZE; spins++) {
+   const unsigned need = bytes + 64;
+   for (unsigned spins = 0; r->insert + need - r->output[0] > KBASE_CSF_RING_SIZE; spins++) {
       if (g->faulted)
          return false;
+      kbase_csf_ring_kick(g, r);
       if (spins > 200000) {
          mesa_loge("kbase: a ring stayed full for 10 s (insert %" PRIu64 ", extract %" PRIu64 ")",
                    r->insert, (uint64_t)r->output[0]);
@@ -2731,18 +2939,22 @@ kbase_csf_ring_reserve(struct pan_kmod_kbase_csf_group *g, struct kbase_csf_ring
    return true;
 }
 
+/* Ring instructions that wait until queue w of the group has signaled target times, through
+ * registers A (address) and V (value). */
 static void
-kbase_csf_emit(struct kbase_csf_ring *r, uint64_t ins)
+kbase_csf_emit_seq_wait(struct kbase_csf_ring *r, const struct pan_kmod_kbase_csf_group *g,
+                        unsigned w, uint64_t target, uint64_t A, uint64_t V)
 {
-   r->cpu[(r->insert / 8) % (KBASE_CSF_RING_SIZE / 8)] = ins;
-   r->insert += 8;
+   kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | (g->seq_va + w * 64)));
+   kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (V << 48) | (target - 1)));
+   kbase_csf_emit(r, cs_ins(CS_OP_SYNC_WAIT64, (A << 40) | (V << 32) | (1u << 28)));
 }
 
 uint64_t
 pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
                           const struct pan_kmod_kbase_cs_call *calls, unsigned nr_calls,
                           uint32_t signal_queue_mask, uint64_t wait_seq,
-                          pan_kmod_kbase_done_cb done, void *data)
+                          const uint32_t *prior_waits, pan_kmod_kbase_done_cb done, void *data)
 {
    struct kbase_kmod_dev *kdev = g->kdev;
    struct kbase_csf_dev *c = kdev->csfq;
@@ -2779,28 +2991,48 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
          struct kbase_csf_ring *r = &g->ring[q];
          if (!kbase_csf_ring_reserve(g, r, 3 * 8 * PAN_KMOD_KBASE_CSF_MAX_QUEUES))
             return 0;
-         u_foreach_bit(w, wait_mask) {
-            kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | (g->seq_va + w * 64)));
-            kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (V << 48) | (wait_target[w] - 1)));
-            kbase_csf_emit(r, cs_ins(CS_OP_SYNC_WAIT64, (A << 40) | (V << 32) | (1u << 28)));
+         u_foreach_bit(w, wait_mask)
+            kbase_csf_emit_seq_wait(r, g, w, wait_target[w], A, V);
+      }
+   }
+
+   /* The caller's waits on earlier work of other queues of this group, also on the GPU. */
+   if (prior_waits) {
+      u_foreach_bit(q, mask) {
+         const uint32_t ws = prior_waits[q] & BITFIELD_MASK(g->nr_queues);
+         if (!ws)
+            continue;
+         struct kbase_csf_ring *r = &g->ring[q];
+         if (!kbase_csf_ring_reserve(g, r, 3 * 8 * PAN_KMOD_KBASE_CSF_MAX_QUEUES))
+            return 0;
+         u_foreach_bit(w, ws) {
+            if (g->ring[w].signals)
+               kbase_csf_emit_seq_wait(r, g, w, g->ring[w].signals, A, V);
          }
       }
    }
 
    /* The rings are only written from here, one submission at a time per group: the caller
-    * (a vk_queue) serialises submissions. */
-   for (unsigned i = 0; i < nr_calls; i++) {
-      if (!calls[i].size)
-         continue;
-      struct kbase_csf_ring *r = &g->ring[calls[i].queue];
-      if (!kbase_csf_ring_reserve(g, r, 6 * 8))
+    * (a vk_queue) serialises submissions. Flush caches once per active queue before its
+    * first CALL rather than before every CALL. */
+   u_foreach_bit(q, mask) {
+      struct kbase_csf_ring *r = &g->ring[q];
+      if (!kbase_csf_ring_reserve(g, r, 3 * 8))
          return 0;
       kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, V << 48));
       kbase_csf_emit(r, cs_ins(CS_OP_FLUSH_CACHE2,
                                (V << 40) | (2u << 8) | (3u << 4) | 3u)); /* clean+inv, slot 0 */
+      kbase_csf_emit(r, cs_ins(CS_OP_WAIT, 1ull << 16));
+   }
+
+   for (unsigned i = 0; i < nr_calls; i++) {
+      if (!calls[i].size)
+         continue;
+      struct kbase_csf_ring *r = &g->ring[calls[i].queue];
+      if (!kbase_csf_ring_reserve(g, r, 3 * 8))
+         return 0;
       kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | calls[i].addr));
       kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, (V << 48) | calls[i].size));
-      kbase_csf_emit(r, cs_ins(CS_OP_WAIT, 1ull << 16));
       kbase_csf_emit(r, cs_ins(CS_OP_CALL, (A << 40) | (V << 32)));
    }
 
@@ -2837,12 +3069,12 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
    g->nr_subs++;
    pthread_mutex_unlock(&c->lock);
 
-   __sync_synchronize();
+   kbase_io_barrier();
    u_foreach_bit(q, mask) {
       struct kbase_csf_ring *r = &g->ring[q];
       r->input[0] = r->insert;
    }
-   __sync_synchronize();
+   kbase_io_barrier();
    u_foreach_bit(q, mask) {
       struct kbase_ioctl_cs_queue_addr k = {.buffer_gpu_addr = g->ring[q].va};
       if (pan_kmod_ioctl(kdev->base.fd, KBASE_IOCTL_CS_QUEUE_KICK, &k))

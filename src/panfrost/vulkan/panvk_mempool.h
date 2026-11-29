@@ -6,6 +6,8 @@
 #ifndef __PANVK_POOL_H__
 #define __PANVK_POOL_H__
 
+#include <string.h>
+
 #include "panvk_priv_bo.h"
 
 #include "kmod/pan_kmod.h"
@@ -16,13 +18,22 @@
 
 struct panvk_bo_pool {
    struct list_head free_bos;
+
+   /* Set for a BO pool that command buffers of several command pools share (the
+    * device's, on CSF): protected by lock and capped at max_size bytes. */
+   bool shared;
+   simple_mtx_t lock;
+   uint64_t size, max_size;
 };
 
 static inline void
 panvk_bo_pool_init(struct panvk_bo_pool *bo_pool)
 {
+   memset(bo_pool, 0, sizeof(*bo_pool));
    list_inithead(&bo_pool->free_bos);
 }
+
+void panvk_bo_pool_init_shared(struct panvk_bo_pool *bo_pool, uint64_t max_size);
 
 void panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool);
 

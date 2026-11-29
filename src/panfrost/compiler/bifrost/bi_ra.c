@@ -976,7 +976,8 @@ bi_coalesce_collects(bi_context *ctx, unsigned first_reg)
 
    bi_foreach_instr_global(ctx, I) {
       if (I->op != BI_OPCODE_COLLECT_I32 || I->nr_srcs < 2 ||
-          I->dest[0].value >= first_reg || I->dest[0].memory)
+          I->dest[0].value >= first_reg || I->dest[0].memory ||
+          BITSET_TEST(skip, I->dest[0].value))
          continue;
 
       bi_foreach_src(I, i) {
@@ -1435,6 +1436,10 @@ bi_ra_lower(bi_context *ctx, unsigned first_reg)
    squeeze_index(ctx);
 }
 
+#define BI_SPILL_HEADROOM             8
+#define BI_SPILL_HEADROOM_HIGH_DEMAND 16
+#define BI_SPILL_HIGH_DEMAND          128
+
 void
 bi_register_allocate(bi_context *ctx)
 {
@@ -1469,7 +1474,14 @@ bi_register_allocate(bi_context *ctx)
          if (ctx->inputs->is_blend)
             UNREACHABLE("Blend shaders may not spill");
 
-         bi_spill_ssa(ctx, regs_to_use);
+         unsigned spill_to = regs_to_use;
+         if (regs_to_use == BI_MAX_REGS) {
+            spill_to -= register_demand > BI_SPILL_HIGH_DEMAND
+                           ? BI_SPILL_HEADROOM_HIGH_DEMAND
+                           : BI_SPILL_HEADROOM;
+         }
+
+         bi_spill_ssa(ctx, spill_to);
          spill_count += bi_lower_spill(ctx, spill_count);
 
          /* By default, we use packed TLS addressing on Valhall.

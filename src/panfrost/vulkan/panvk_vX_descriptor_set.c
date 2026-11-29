@@ -196,7 +196,7 @@ write_image_view_desc(struct panvk_descriptor_set *set,
                            type);
 #else
          write_nulldesc(set, binding, elem,
-                        get_sampler_subdesc_info(binding_layout->type, plane));
+                        get_tex_subdesc_info(type, plane));
 #endif
       }
       return;

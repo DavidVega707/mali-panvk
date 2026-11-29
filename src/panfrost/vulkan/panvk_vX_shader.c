@@ -1266,7 +1266,8 @@ v9_gs_record_layout(uint64_t written, uint32_t *offsets)
       offsets[i] = PANVK_GS_SLOT_UNUSED;
    u_foreach_bit64(loc, written) {
       if ((loc < VARYING_SLOT_VAR0 && loc != PANVK_GS_VIEWPORT_INDEX_SLOT &&
-           loc != VARYING_SLOT_CLIP_DIST0 && loc != VARYING_SLOT_CLIP_DIST1) ||
+           loc != VARYING_SLOT_CLIP_DIST0 && loc != VARYING_SLOT_CLIP_DIST1 &&
+           loc != VARYING_SLOT_PSIZ) ||
           loc >= 64)
          continue;
       offsets[loc] = stride;
@@ -1389,7 +1390,9 @@ v9_collect_gs_outputs(nir_shader *nir, struct v9_gs_out *outs, uint64_t *written
    unsigned n = 0;
    *written = 0;
    nir_foreach_shader_out_variable(var, nir) {
-      if (var->data.compact || var->data.location < VARYING_SLOT_VAR0)
+      if (var->data.compact ||
+          (var->data.location < VARYING_SLOT_VAR0 &&
+           var->data.location != VARYING_SLOT_PSIZ))
          continue;
       const struct glsl_type *type = var->type;
       const unsigned elems = glsl_type_is_array(type) ? glsl_get_length(type) : 1;
@@ -1497,8 +1500,11 @@ v9_build_gs_rast(struct panvk_device *dev, const struct v9_gs_out *outs, unsigne
    for (unsigned i = 0; i < n; i++) {
       char name[16];
       snprintf(name, sizeof(name), "o%u", outs[i].loc);
-      nir_variable *var = nir_variable_create(
-         b.shader, nir_var_shader_out, glsl_vector_type(GLSL_TYPE_UINT, outs[i].ncomp), name);
+      const struct glsl_type *vtype = outs[i].loc == VARYING_SLOT_PSIZ
+         ? glsl_float_type()
+         : glsl_vector_type(GLSL_TYPE_UINT, outs[i].ncomp);
+      nir_variable *var =
+         nir_variable_create(b.shader, nir_var_shader_out, vtype, name);
       var->data.location = outs[i].loc;
       nir_def *byte = nir_iadd_imm(&b, nir_imul_imm(&b, vid, gs->gs.rec_stride),
                                    gs->gs.rec_offsets[outs[i].loc]);
@@ -2227,6 +2233,15 @@ panvk_vs_xfb_passthrough(const nir_shader *nir)
           panvk_gs_xfb_table(nir->xfb_info, table) > 0;
 }
 
+static bool
+nir_reads_instance_or_draw_id(const nir_shader *nir)
+{
+   return BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_INSTANCE_ID) ||
+          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_BASE_INSTANCE) ||
+          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_INSTANCE_INDEX) ||
+          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_DRAW_ID);
+}
+
 static VkResult
 panvk_compile_shader(struct panvk_device *dev,
                      struct vk_shader_compile_info *info,
@@ -2322,17 +2337,32 @@ panvk_compile_shader(struct panvk_device *dev,
          NIR_PASS(_, info->nir, panvk_nir_lower_cull_vs, clip_count);
       }
 #if PAN_ARCH >= 9
-      /* Polygon modes, and transform feedback with no geometry or tess stage after the vertex
-       * shader (captured by panvk_per_arch(xfb_passthrough_gs)): the emulation variant first
-       * (on a clone), then the HW one. */
-      const bool xfb_pt = !(info->next_stage_mask & (VK_SHADER_STAGE_GEOMETRY_BIT |
-                                                     VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)) &&
-                          panvk_vs_xfb_passthrough(info->nir);
-      const bool poly = !feeds_emulation && (xfb_pt || vs_may_draw_polygon_mode(&dev->vk.enabled_features, state));
+      /* Polygon modes, transform feedback, and standalone v10-v12 vertex shaders
+       * with memory stores/atomics: compile the compute-based POLY_REC +
+       * POLY_RAST pair so side effects execute once per vertex. */
+      const bool standalone_vs =
+         !(info->next_stage_mask & (VK_SHADER_STAGE_GEOMETRY_BIT |
+                                    VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT));
+      if (PAN_ARCH >= 10 &&
+          ((standalone_vs && PAN_ARCH < 13) ||
+           (info->next_stage_mask & VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)))
+         nir_shader_gather_info(info->nir, nir_shader_get_entrypoint(info->nir));
+      const bool vs_reads_inst = nir_reads_instance_or_draw_id(info->nir);
+      const bool vs_app_writes_mem = info->nir->info.writes_memory;
+      const bool xfb_pt = standalone_vs && panvk_vs_xfb_passthrough(info->nir);
+      const bool vs_writes_mem =
+         standalone_vs && PAN_ARCH >= 10 && PAN_ARCH < 13 &&
+         info->nir->info.writes_memory;
+      const bool poly = !feeds_emulation &&
+                        (xfb_pt || vs_writes_mem ||
+                         vs_may_draw_polygon_mode(&dev->vk.enabled_features, state));
       static const enum panvk_vs_variant order[] = {PANVK_VS_VARIANT_POLY_REC,
                                                     PANVK_VS_VARIANT_HW};
 #else
       const bool xfb_pt = panvk_vs_xfb_passthrough(info->nir);
+      const bool vs_writes_mem = false;
+      const bool vs_app_writes_mem = false;
+      const bool vs_reads_inst = false;
       const bool poly = false;
       static const enum panvk_vs_variant order[] = {PANVK_VS_VARIANT_HW};
 #endif
@@ -2347,6 +2377,9 @@ panvk_compile_shader(struct panvk_device *dev,
             variant->gs.vs_xfb_size = nir_xfb_info_size(info->nir->xfb_info->output_count);
             memcpy(variant->gs.vs_xfb_info, info->nir->xfb_info, variant->gs.vs_xfb_size);
          }
+         variant->gs.vs_writes_memory = vs_writes_mem;
+         variant->gs.app_writes_memory = vs_app_writes_mem;
+         variant->gs.reads_instance_id = vs_reads_inst;
 
          /* Each variant gets its own NIR. To save an extra clone, we use the
           * original NIR for the last stage.
@@ -2705,6 +2738,8 @@ panvk_compile_shader(struct panvk_device *dev,
       NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out, glsl_type_size, 0);
       NIR_PASS(_, nir, nir_opt_constant_folding);
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      variant->gs.app_writes_memory = nir->info.writes_memory;
+      variant->gs.reads_instance_id = nir_reads_instance_or_draw_id(nir);
 
       variant->gs.tcs_per_vertex_outputs = poly_tcs_per_vertex_outputs(nir);
       variant->gs.tcs_nr_patch_outputs = util_last_bit(nir->info.patch_outputs_written);
@@ -2758,6 +2793,9 @@ panvk_compile_shader(struct panvk_device *dev,
       NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees, nir_var_shader_in, UINT32_MAX);
       NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in, glsl_type_size, 0);
       NIR_PASS(_, nir, nir_opt_constant_folding);
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      variant->gs.app_writes_memory = nir->info.writes_memory;
+      variant->gs.reads_instance_id = nir_reads_instance_or_draw_id(nir);
       NIR_PASS(_, nir, poly_nir_lower_tes, false);
       panvk_nir_tes_to_gs(nir);
 
@@ -3892,6 +3930,8 @@ panvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
    struct panvk_cmd_buffer *cmd =
       container_of(vk_cmd, struct panvk_cmd_buffer, vk);
 
+   panvk_per_arch(flush_tess_coalesce)(cmd);
+
    for (uint32_t i = 0; i < stage_count; i++) {
       struct panvk_shader *shader =
          container_of(shaders[i], struct panvk_shader, vk);
@@ -4157,10 +4197,12 @@ build_xfb_passthrough_gs(const nir_xfb_info *xfb, enum mesa_prim prim, bool psiz
    nir->info.gs.vertices_out = n;
    nir->info.gs.invocations = 1;
    nir->info.gs.active_stream_mask = 1;
-   nir->info.has_transform_feedback_varyings = true;
-   for (unsigned i = 0; i < NIR_MAX_XFB_BUFFERS; i++)
-      nir->info.xfb_stride[i] = xfb->buffers[i].stride / 4;
-   nir->xfb_info = ralloc_memdup(nir, xfb, nir_xfb_info_size(xfb->output_count));
+   if (xfb) {
+      nir->info.has_transform_feedback_varyings = true;
+      for (unsigned i = 0; i < NIR_MAX_XFB_BUFFERS; i++)
+         nir->info.xfb_stride[i] = xfb->buffers[i].stride / 4;
+      nir->xfb_info = ralloc_memdup(nir, xfb, nir_xfb_info_size(xfb->output_count));
+   }
 
    const unsigned nslots = PAN_ARCH >= 9 ? 36 : 34;
    nir_variable *in[36], *out[36];
@@ -4215,19 +4257,22 @@ panvk_per_arch(xfb_passthrough_gs)(struct panvk_device *dev, const struct panvk_
    simple_mtx_lock(&dev->polygon_gs.lock);
    util_dynarray_foreach(&dev->xfb_gs, struct panvk_xfb_gs_entry, e) {
       if (e->prim == prim && e->psiz == psiz && e->size == vs->gs.vs_xfb_size &&
-          !memcmp(e->info, vs->gs.vs_xfb_info, e->size)) {
+          (!e->size || !memcmp(e->info, vs->gs.vs_xfb_info, e->size))) {
          found = e->shader;
          break;
       }
    }
    if (!found) {
       struct panvk_shader *shader;
-      void *info = malloc(vs->gs.vs_xfb_size);
-      if (info &&
+      void *info = vs->gs.vs_xfb_size ? malloc(vs->gs.vs_xfb_size) : NULL;
+      const nir_xfb_info *xfb =
+         vs->gs.vs_xfb_size ? (const nir_xfb_info *)vs->gs.vs_xfb_info : NULL;
+      if ((!vs->gs.vs_xfb_size || info) &&
           panvk_per_arch(create_shader)(
-             dev, build_xfb_passthrough_gs((const nir_xfb_info *)vs->gs.vs_xfb_info, prim, psiz),
+             dev, build_xfb_passthrough_gs(xfb, prim, psiz),
              &shader) == VK_SUCCESS) {
-         memcpy(info, vs->gs.vs_xfb_info, vs->gs.vs_xfb_size);
+         if (info)
+            memcpy(info, vs->gs.vs_xfb_info, vs->gs.vs_xfb_size);
          struct panvk_xfb_gs_entry e = {
             .size = vs->gs.vs_xfb_size,
             .prim = prim,

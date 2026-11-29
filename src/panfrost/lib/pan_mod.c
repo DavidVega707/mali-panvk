@@ -776,11 +776,19 @@ pan_mod_interleaved_64k_test_props(const struct pan_kmod_dev_props *dprops,
       tile_extent_el.height * util_format_get_blockheight(iprops->format),
    };
 
-   /* If our image is too thin it might make more sense to use U-interleaved or
-    * even linear */
-   if (iprops->extent_px.width < tile_extent_px.width / 2 ||
-       iprops->extent_px.height < tile_extent_px.height / 2)
-      return PAN_MOD_NOT_OPTIMAL;
+   /* Unless sparse residency requires 64 KiB tile granularity, avoid 64 KiB
+    * per-slice padding on thin images or small mipmapped textures where
+    * U-interleaved / linear saves several times the memory. */
+   if (!(iusage && iusage->standard_sparse_mapping_granularity)) {
+      if (iprops->extent_px.width < tile_extent_px.width / 2 ||
+          iprops->extent_px.height < tile_extent_px.height / 2)
+         return PAN_MOD_NOT_OPTIMAL;
+
+      if (iprops->nr_slices > 1 &&
+          (iprops->extent_px.width < tile_extent_px.width * 2 ||
+           iprops->extent_px.height < tile_extent_px.height * 2))
+         return PAN_MOD_NOT_OPTIMAL;
+   }
 
    return PAN_MOD_OPTIMAL;
 }

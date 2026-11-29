@@ -42,22 +42,61 @@
 #include "vk_format.h"
 #include "vk_synchronization.h"
 
+/* A reference on the device's thread stacks, replaced by larger ones first if a thread needs more
+ * than they give it. *thread_size comes back as the size every job using them has to declare. */
+static struct panvk_priv_bo *
+get_thread_stacks(struct panvk_device *dev, uint32_t *thread_size)
+{
+   const struct pan_kmod_dev_props *props =
+      &to_panvk_physical_device(dev->vk.physical)->kmod.dev->props;
+   const uint32_t needed = 16u << pan_get_stack_shift(*thread_size);
+   struct panvk_priv_bo *stacks = NULL;
+
+   simple_mtx_lock(&dev->thread_stacks.lock);
+
+   if (dev->thread_stacks.thread_size < needed) {
+      const unsigned size =
+         pan_get_total_stack_size(needed, pan_query_thread_tls_alloc(props),
+                                  pan_query_core_id_range(props));
+      struct panvk_priv_bo *larger;
+
+      if (panvk_priv_bo_create(
+             dev, size,
+             panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_NO_MMAP),
+             VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &larger) == VK_SUCCESS) {
+         panvk_priv_bo_unref(dev->thread_stacks.bo);
+         dev->thread_stacks.bo = larger;
+         dev->thread_stacks.thread_size = needed;
+      }
+   }
+
+   if (dev->thread_stacks.thread_size >= needed) {
+      stacks = panvk_priv_bo_ref(dev->thread_stacks.bo);
+      *thread_size = dev->thread_stacks.thread_size;
+   }
+
+   simple_mtx_unlock(&dev->thread_stacks.lock);
+
+   return stacks;
+}
+
 static void
 emit_tls(struct panvk_cmd_buffer *cmdbuf)
 {
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
-   struct panvk_physical_device *phys_dev =
-      to_panvk_physical_device(dev->vk.physical);
-   unsigned core_id_range = pan_query_core_id_range(&phys_dev->kmod.dev->props);
 
    if (cmdbuf->state.tls.info.tls.size) {
-      unsigned thread_tls_alloc =
-         pan_query_thread_tls_alloc(&phys_dev->kmod.dev->props);
-      unsigned size = pan_get_total_stack_size(cmdbuf->state.tls.info.tls.size,
-                                               thread_tls_alloc, core_id_range);
+      uint32_t thread_size = cmdbuf->state.tls.info.tls.size;
 
-      cmdbuf->state.tls.info.tls.ptr =
-         panvk_cmd_alloc_dev_mem(cmdbuf, tls, size, 4096).gpu;
+      assert(!cmdbuf->state.tls.stacks);
+      cmdbuf->state.tls.stacks = get_thread_stacks(dev, &thread_size);
+      if (cmdbuf->state.tls.stacks) {
+         cmdbuf->state.tls.info.tls.size = thread_size;
+         cmdbuf->state.tls.info.tls.ptr = cmdbuf->state.tls.stacks->addr.dev;
+      } else {
+         vk_command_buffer_set_error(&cmdbuf->vk,
+                                     VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
    }
 
    assert(!cmdbuf->state.tls.info.wls.size);
@@ -256,17 +295,23 @@ flush_cs_pool(struct panvk_cmd_buffer *cmdbuf)
 
    list_for_each_entry(struct panvk_priv_bo, bo, &pool->bos, node) {
       const uint64_t bo_size = pan_kmod_bo_size(bo->bo);
-      uint64_t start = 0, end = bo_size;
+      uint64_t start = bo_size, end = 0;
 
       for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++) {
          const struct cs_builder *b = &cmdbuf->state.cs[i].builder;
          const uint64_t root = b->root_chunk.buffer.gpu;
 
          if (root >= bo->addr.dev && root < bo->addr.dev + bo_size) {
-            start = root - bo->addr.dev;
-            end = MIN2(start + (uint64_t)b->root_chunk.size * 8, bo_size);
-            break;
+            uint64_t s = root - bo->addr.dev;
+            uint64_t e = MIN2(s + (uint64_t)b->root_chunk.size * 8, bo_size);
+            start = MIN2(start, s);
+            end = MAX2(end, e);
          }
+      }
+
+      if (end == 0) {
+         start = 0;
+         end = bo_size;
       }
 
       if (end > start)
@@ -281,6 +326,8 @@ VKAPI_ATTR VkResult VKAPI_CALL
 panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+
+   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
 
    /* A subqueue nothing was recorded on (typically compute in a graphics
     * command buffer) wrote no pool memory, so it can skip the end-of-CS
@@ -443,13 +490,26 @@ add_memory_dependency(struct panvk_cache_flush_info *cache_flush,
 static void
 collect_cache_flush_info(enum panvk_subqueue_id subqueue,
                          struct panvk_cache_flush_info *cache_flush,
+                         VkPipelineStageFlags2 src_stages,
+                         VkPipelineStageFlags2 dst_stages,
                          VkAccessFlags2 src_access, VkAccessFlags2 dst_access)
 {
-   /* limit access to the subqueue and host */
-   const VkPipelineStageFlags2 subqueue_stages =
-      panvk_get_subqueue_stages(subqueue) | VK_PIPELINE_STAGE_2_HOST_BIT;
-   src_access = vk_filter_src_access_flags2(subqueue_stages, src_access);
-   dst_access = vk_filter_dst_access_flags2(subqueue_stages, dst_access);
+   /* Only flush/invalidate caches on subqueues that actually participate in
+    * src_stages or dst_stages (plus HOST domain transfers on active subqueues). */
+   const VkPipelineStageFlags2 sq_stages = panvk_get_subqueue_stages(subqueue);
+   VkPipelineStageFlags2 src_filter = src_stages & sq_stages;
+   VkPipelineStageFlags2 dst_filter = dst_stages & sq_stages;
+
+   if (dst_filter)
+      src_filter |= src_stages & VK_PIPELINE_STAGE_2_HOST_BIT;
+   if (src_filter)
+      dst_filter |= dst_stages & VK_PIPELINE_STAGE_2_HOST_BIT;
+
+   if (!src_filter && !dst_filter)
+      return;
+
+   src_access = vk_filter_src_access_flags2(src_filter, src_access);
+   dst_access = vk_filter_dst_access_flags2(dst_filter, dst_access);
 
    add_memory_dependency(cache_flush, src_access, dst_access);
 }
@@ -501,8 +561,8 @@ collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
          deps->src[i].wait_sb_mask |= dev->csf.sb.all_iters_mask;
       }
 
-      collect_cache_flush_info(i, &deps->src[i].cache_flush, src.access,
-                               dst.access);
+      collect_cache_flush_info(i, &deps->src[i].cache_flush, src.stages,
+                               dst.stages, src.access, dst.access);
 
       deps->dst[i].wait_subqueue_mask |= wait_masks[i];
    }
@@ -587,10 +647,22 @@ panvk_per_arch(add_cs_deps)(struct panvk_cmd_buffer *cmdbuf,
 
    for (uint32_t i = 0; i < in->bufferMemoryBarrierCount; i++) {
       const VkBufferMemoryBarrier2 *barrier = &in->pBufferMemoryBarriers[i];
+      VK_FROM_HANDLE(panvk_buffer, buf, barrier->buffer);
       struct panvk_sync_scope src = {barrier->srcStageMask, barrier->srcAccessMask};
       struct panvk_sync_scope dst = {barrier->dstStageMask, barrier->dstAccessMask};
       normalize_dependency(&src, &dst, barrier->srcQueueFamilyIndex,
                            barrier->dstQueueFamilyIndex);
+
+      /* Buffers are coherent with L2/LS except when sampled via a texel
+       * buffer view. Avoid invalidating texture/RO L1 caches otherwise. */
+      if (!(buf->vk.usage & VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT)) {
+         const VkAccessFlags2 skip_ro =
+            VK_ACCESS_2_SHADER_READ_BIT |
+            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+            VK_ACCESS_2_TRANSFER_READ_BIT;
+         src.access &= ~skip_ro;
+         dst.access &= ~skip_ro;
+      }
 
       collect_cs_deps(cmdbuf, in, src, dst, out);
    }
@@ -774,6 +846,7 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                     const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
    struct panvk_cs_deps deps = {0};
 
    panvk_per_arch(add_cs_deps)(cmdbuf, pDependencyInfo, &deps, false);
@@ -942,6 +1015,7 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++)
       cs_builder_fini(&cmdbuf->state.cs[i].builder);
 
+   panvk_priv_bo_unref(cmdbuf->state.tls.stacks);
    memset(&cmdbuf->state, 0, sizeof(cmdbuf->state));
    init_cs_builders(cmdbuf);
 }
@@ -964,6 +1038,7 @@ panvk_destroy_cmdbuf(struct vk_command_buffer *vk_cmdbuf)
    panvk_pool_cleanup(&cmdbuf->cs_pool);
    panvk_pool_cleanup(&cmdbuf->desc_pool);
    panvk_pool_cleanup(&cmdbuf->tls_pool);
+   panvk_priv_bo_unref(cmdbuf->state.tls.stacks);
    list_splicetail(&cmdbuf->push_sets, &pool->push_sets);
    vk_command_buffer_finish(&cmdbuf->vk);
    vk_free(&dev->vk.alloc, cmdbuf);
@@ -1005,7 +1080,8 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
       .owns_bos = true,
       .needs_locking = false,
    };
-   panvk_pool_init(&cmdbuf->cs_pool, device, &pool->cs_bo_pool, NULL, &cs_pool_props);
+   panvk_pool_init(&cmdbuf->cs_pool, device, &device->mempools.cmd.cs, NULL,
+                   &cs_pool_props);
 
    struct panvk_pool_properties desc_pool_props = {
       .create_flags =
@@ -1016,7 +1092,7 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
       .owns_bos = true,
       .needs_locking = false,
    };
-   panvk_pool_init(&cmdbuf->desc_pool, device, &pool->desc_bo_pool, NULL,
+   panvk_pool_init(&cmdbuf->desc_pool, device, &device->mempools.cmd.desc, NULL,
                    &desc_pool_props);
 
    struct panvk_pool_properties tls_pool_props = {
@@ -1028,8 +1104,8 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
       .owns_bos = true,
       .needs_locking = false,
    };
-   panvk_pool_init(&cmdbuf->tls_pool, device, &pool->tls_bo_pool, &pool->tls_big_bo_pool,
-                   &tls_pool_props);
+   panvk_pool_init(&cmdbuf->tls_pool, device, &device->mempools.cmd.tls,
+                   &device->mempools.cmd.tls_big, &tls_pool_props);
 
    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->utrace.uts); i++)
       u_trace_init(&cmdbuf->utrace.uts[i], &device->utrace.utctx);
@@ -1108,6 +1184,8 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
 
    if (commandBufferCount == 0)
       return;
+
+   panvk_per_arch(flush_tess_coalesce)(primary);
 
    /* Write out any pending seqno changes to registers before calling
     * secondary command buffers. */

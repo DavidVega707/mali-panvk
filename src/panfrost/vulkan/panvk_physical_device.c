@@ -538,7 +538,8 @@ panvk_physical_device_init(struct panvk_physical_device *device,
     * import, so image AHardwareBuffers ask for a linear one. See panvk_android.c. */
    if (pan_kmod_dev_is_kbase(device->kmod.dev))
       device->vk.android_ahb_image_usage =
-         MALI_GRALLOC_USAGE_NO_AFBC | GRALLOC_USAGE_HW_COMPOSER;
+         MALI_GRALLOC_USAGE_NO_AFBC | GRALLOC_USAGE_HW_COMPOSER |
+         GRALLOC_USAGE_SW_READ_RARELY | GRALLOC_USAGE_SW_WRITE_RARELY;
 
    /* pipeline binary props rely on disk cache init state */
    panvk_arch_dispatch(arch, get_physical_device_properties, instance, device,

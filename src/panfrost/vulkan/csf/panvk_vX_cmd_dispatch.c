@@ -39,6 +39,9 @@ void panvk_per_arch(cmd_signal_barrier)(
    struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
 
    switch (barrier) {
+   case PANVK_CSF_BARRIER_NONE:
+      break;
+
    case PANVK_CSF_BARRIER_SYNC : {
 #if PAN_ARCH >= 11
       struct cs_index sync_addr = cs_scratch_reg64(b, 0);
@@ -143,6 +146,17 @@ panvk_per_arch(cmd_dispatch_prepare_tls)(
 {
    struct panvk_physical_device *phys_dev =
       to_panvk_physical_device(cmdbuf->vk.base.device->physical);
+
+   if (!cs->info.tls_size && !cs->info.wls_size) {
+      if (!cmdbuf->state.tls.empty_desc.gpu) {
+         cmdbuf->state.tls.empty_desc = panvk_cmd_alloc_desc(cmdbuf, LOCAL_STORAGE);
+         if (!cmdbuf->state.tls.empty_desc.gpu)
+            return 0;
+         struct pan_tls_info empty_tls = {0};
+         GENX(pan_emit_tls)(&empty_tls, cmdbuf->state.tls.empty_desc.cpu);
+      }
+      return cmdbuf->state.tls.empty_desc.gpu;
+   }
 
    struct pan_ptr tsd = panvk_cmd_alloc_desc(cmdbuf, LOCAL_STORAGE);
    if (!tsd.gpu)
@@ -420,12 +434,13 @@ panvk_per_arch(CmdDispatchBase)(VkCommandBuffer commandBuffer,
                                 uint32_t groupCountY, uint32_t groupCountZ)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
    const struct panvk_shader_variant *shader =
       panvk_shader_only_variant(cmdbuf->state.compute.shader);
    struct panvk_dispatch_info info = {
       .wg_base = {baseGroupX, baseGroupY, baseGroupZ},
       .direct.wg_count = {groupCountX, groupCountY, groupCountZ},
-      .barrier = PANVK_CSF_BARRIER_SYNC,
+      .barrier = PANVK_CSF_BARRIER_NONE,
    };
 
    panvk_per_arch(panvk_instr_begin_work)(PANVK_SUBQUEUE_COMPUTE, cmdbuf,
@@ -457,10 +472,11 @@ panvk_per_arch(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
+   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
    uint64_t buffer_gpu = panvk_buffer_gpu_ptr(buffer, offset);
    struct panvk_dispatch_info info = {
       .indirect.buffer_dev_addr = buffer_gpu,
-      .barrier = PANVK_CSF_BARRIER_SYNC,
+      .barrier = PANVK_CSF_BARRIER_NONE,
    };
 
    panvk_per_arch(panvk_instr_begin_work)(

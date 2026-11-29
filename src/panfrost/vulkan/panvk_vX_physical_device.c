@@ -164,6 +164,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_depth_clip_enable = true,
       .EXT_depth_clip_control = true,
       .EXT_device_address_binding_report = true,
+      .EXT_device_fault = true,
       .EXT_device_memory_report = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
       .EXT_display_control = true,
@@ -176,6 +177,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_acquire_unmodified = true,
       .EXT_external_memory_dma_buf = true,
+      .EXT_frame_boundary = true,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_graphics_pipeline_library = true,
@@ -196,12 +198,16 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_map_memory_placed = true,
       .EXT_nested_command_buffer = PAN_ARCH >= 10,
       .EXT_memory_budget = true,
+      .EXT_memory_priority = PAN_ARCH >= 10,
+      .EXT_pageable_device_local_memory = PAN_ARCH >= 10,
+      .EXT_multi_draw = true,
       .EXT_non_seamless_cube_map = true,
       .EXT_mutable_descriptor_type = PAN_ARCH >= 9,
       .EXT_multisampled_render_to_single_sampled = true,
       .EXT_physical_device_drm = true,
       .EXT_pipeline_creation_cache_control = true,
       .EXT_pipeline_creation_feedback = true,
+      .EXT_pipeline_protected_access = true,
       .EXT_pipeline_robustness = true,
 #ifdef PANVK_USE_WSI_PLATFORM
 	  .EXT_present_timing =
@@ -238,6 +244,7 @@ panvk_per_arch(get_physical_device_extensions)(
       /* Captured from the geometry shader emulation (panvk_nir_lower_gs.c). */
       .EXT_transform_feedback = true,
       .EXT_vertex_attribute_divisor = true,
+      .EXT_vertex_attribute_robustness = PAN_ARCH >= 10,
       .EXT_vertex_input_dynamic_state = true,
       .EXT_ycbcr_2plane_444_formats = PAN_ARCH >= 10,
       .EXT_ycbcr_image_arrays = PAN_ARCH >= 10,
@@ -371,10 +378,10 @@ panvk_per_arch(get_physical_device_features)(
        * stores over the position and varying variants, which the spec allows as extra
        * invocations. vkd3d-proton needs this for D3D12 feature level 11_1 and up. */
       .vertexPipelineStoresAndAtomics =
-         PAN_ARCH < 9 || PAN_ARCH >= 13 ||
+         PAN_ARCH != 9 ||
          instance->drirc.misc.force_enable_shader_atomics,
       .fragmentStoresAndAtomics = true,
-      .shaderTessellationAndGeometryPointSize = false,
+      .shaderTessellationAndGeometryPointSize = PAN_ARCH >= 9,
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
       .shaderStorageImageMultisample = false,
@@ -401,7 +408,7 @@ panvk_per_arch(get_physical_device_features)(
       .sparseResidency8Samples = false,
       .sparseResidency16Samples = false,
       .sparseResidencyAliased = false, /* https://gitlab.freedesktop.org/panfrost/mesa/-/issues/237 */
-      .variableMultisampleRate = false,
+      .variableMultisampleRate = PAN_ARCH >= 10,
       .inheritedQueries = false,
 
       /* Vulkan 1.1 */
@@ -768,6 +775,24 @@ panvk_per_arch(get_physical_device_features)(
       .memoryMapPlaced = true,
       .memoryMapRangePlaced = false,
       .memoryUnmapReserve = true,
+      .memoryPriority = PAN_ARCH >= 10,
+      .pageableDeviceLocalMemory = PAN_ARCH >= 10,
+
+      /* VK_EXT_multi_draw */
+      .multiDraw = true,
+
+      /* VK_EXT_vertex_attribute_robustness */
+      .vertexAttributeRobustness = PAN_ARCH >= 10,
+
+      /* VK_EXT_pipeline_protected_access */
+      .pipelineProtectedAccess = false,
+
+      /* VK_EXT_frame_boundary */
+      .frameBoundary = true,
+
+      /* VK_EXT_device_fault */
+      .deviceFault = true,
+      .deviceFaultVendorBinary = false,
 
       /* VK_EXT_non_seamless_cube_map */
       .nonSeamlessCubeMap = true,
@@ -1359,6 +1384,9 @@ panvk_per_arch(get_physical_device_properties)(
 
       /* VK_EXT_custom_border_color */
       .maxCustomBorderColorSamplers = 32768,
+
+      /* VK_EXT_multi_draw */
+      .maxMultiDrawCount = 2048,
 
       /* VK_EXT_descriptor_heap: each heap is a resource table entry of
        * PANVK_DESCRIPTOR_SIZE descriptors, indexed by a 24-bit handle. */

@@ -462,11 +462,15 @@ struct panvk_shader_variant {
        * against it tests exactly these. */
       uint8_t vs_clip_count;
       uint8_t vs_cull_count;
-      /* Vertex shaders with transform feedback outputs: their nir_xfb_info, from which the
-       * internal pass-through geometry shader that captures them is built when no geometry or
-       * tess stage follows (panvk_per_arch(xfb_passthrough_gs)). 0 = none. */
+      /* Vertex shaders with transform feedback outputs or vertex-stage memory
+       * writes/atomics: vs_xfb_info is captured by xfb_passthrough_gs (0 = none),
+       * and vs_writes_memory routes standalone VS draws through POLY_REC compute +
+       * xfb_passthrough_gs so IDVS never re-runs or speculates side effects. */
       uint32_t vs_xfb_size;
       uint64_t vs_xfb_info[PANVK_VS_XFB_INFO_QWORDS];
+      bool vs_writes_memory;
+      bool app_writes_memory;
+      bool reads_instance_id;
       /* Geometry shaders: writes gl_ViewportIndex (see panvk_nir_lower_viewport_scissor_fs). */
       bool writes_viewport;
       /* Tess control and tess eval shaders: the execution modes, which either stage may carry

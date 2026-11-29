@@ -171,8 +171,13 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
                         task_increment, task_axis, PANVK_PRECOMP_RES_SEL);
 
    if (ctx->on_vt) {
-      /* Whatever follows on this queue consumes the result. */
+      /* Whatever follows on this queue consumes the result; on v11+ wait only
+       * on this kernel's scoreboard so prior IDVS draws keep running. */
+#if PAN_ARCH >= 11
+      cs_wait_indirect(b);
+#else
       cs_wait_slots(b, dev->csf.sb.all_iters_mask);
+#endif
       return;
    }
 

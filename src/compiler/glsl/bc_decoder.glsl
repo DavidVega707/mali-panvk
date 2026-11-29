@@ -2519,7 +2519,8 @@ void main()
    /* 1 in 64 blocks feeds the histogram (endpoints are bytes 0-1, already read).
     * Skipped on the transcode path, which must stay ALU-free. */
 #if !defined(BC_OUT_U32X4) && !defined(BC_OUT_EAC) && !defined(BC_OUT_BC3) && \
-    !defined(BC_OUT_ASTC) && !defined(BC_OUT_EAC_R) && !defined(BC_OUT_ASTC7)
+    !defined(BC_OUT_ASTC) && !defined(BC_OUT_EAC_R) && !defined(BC_OUT_ASTC7) && \
+    !defined(BC_OUT_UNORM8)
    if (((bx | by) & 7) == 0) {
       if (pc.format == BC_FMT_BC4_UNORM || pc.format == BC_FMT_BC4_SNORM) {
          bc_record_spread(blk, 0, int(bc_bits(blk, 0, 8)), int(bc_bits(blk, 8, 8)));
@@ -2606,6 +2607,45 @@ void main()
       bc_rgtc_block(blk, 64, true, green);
       for (int t = 0; t < 16; t++) texels[t] = vec4(red[t], green[t], 0.0, 1.0);
       break;
+#endif
+#if defined(BC_OUT_UNORM8)
+   case BC_FMT_BC2:
+   case BC_FMT_BC3: {
+      const bool bc3 = (pc.format == BC_FMT_BC3);
+      int apal[8] = int[](0, 0, 0, 0, 0, 0, 0, 0);
+      if (bc3) {
+         const int a0 = int(bc_bits(blk, 0, 8)), a1 = int(bc_bits(blk, 8, 8));
+         apal[0] = a0;
+         apal[1] = a1;
+         if (a0 > a1) {
+            for (int i = 1; i < 7; i++)
+               apal[i + 1] = ((7 - i) * a0 + i * a1 + 3) / 7;
+         } else {
+            for (int i = 1; i < 5; i++)
+               apal[i + 1] = ((5 - i) * a0 + i * a1 + 2) / 5;
+            apal[6] = 0;
+            apal[7] = 255;
+         }
+      }
+      const uint c0 = bc_bits(blk, 64, 16), c1 = bc_bits(blk, 80, 16);
+      const uint idx = bc_bits(blk, 96, 32);
+      const int r0 = int((c0 >> 11) & 31u), g0 = int((c0 >> 5) & 63u), b0 = int(c0 & 31u);
+      const int r1 = int((c1 >> 11) & 31u), g1 = int((c1 >> 5) & 63u), b1 = int(c1 & 31u);
+      const ivec3 e0 = ivec3((r0 << 3) | (r0 >> 2), (g0 << 2) | (g0 >> 4), (b0 << 3) | (b0 >> 2));
+      const ivec3 e1 = ivec3((r1 << 3) | (r1 >> 2), (g1 << 2) | (g1 >> 4), (b1 << 3) | (b1 >> 2));
+      const ivec3 cpal[4] = ivec3[](
+         e0,
+         e1,
+         (2 * e0 + e1 + 1) / 3,
+         (e0 + 2 * e1 + 1) / 3
+      );
+      for (int t = 0; t < 16; t++) {
+         const ivec3 rgb = cpal[(idx >> uint(2 * t)) & 3u];
+         const int a = bc3 ? apal[bc_bits(blk, 16 + 3 * t, 3)] : int(bc_bits(blk, 4 * t, 4)) * 17;
+         texels[t] = vec4(ivec4(rgb, a)) / 255.0;
+      }
+      break;
+   }
 #endif
    default: /* BC_FMT_BC7 */
 /* Every variant that consumes decoded BC7 texels must be listed here: the #else writes opaque

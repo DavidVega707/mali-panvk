@@ -59,6 +59,7 @@ struct panvk_cmd_compute_state {
 
 #if PAN_ARCH >= 10
 enum panvk_csf_barrier {
+   PANVK_CSF_BARRIER_NONE,
    PANVK_CSF_BARRIER_SYNC,
    PANVK_CSF_BARRIER_WAIT,
 };

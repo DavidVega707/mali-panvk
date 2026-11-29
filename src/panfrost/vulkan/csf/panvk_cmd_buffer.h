@@ -536,8 +536,12 @@ panvk_cs_reg_whitelist(cmdbuf_regs, {PANVK_CS_REG_RUN_IDVS_SR_START,
 
 struct panvk_tls_state {
    struct pan_ptr desc;
+   struct pan_ptr empty_desc;
    struct pan_tls_info info;
    unsigned max_wg_count;
+   /* The device's thread stacks desc points at once the command buffer has ended: a reference,
+    * dropped when the command buffer is reset. */
+   struct panvk_priv_bo *stacks;
 };
 
 struct panvk_cond_render_state {
@@ -893,11 +897,6 @@ panvk_per_arch(calculate_task_axis_and_increment)(
       return;
    }
 
-   /* We used to maximize threads_per_task, but that is ideal when the system
-    * has a single gpu client. When there are multiple gpu clients, we want
-    * smaller threads_per_task such that cores can be more fairly shared among
-    * the clients.
-    */
    threads_per_task = DIV_ROUND_UP(max_thread_cnt, props->max_tasks_per_core);
 
    wgs_per_task = threads_per_task / threads_per_wg;
