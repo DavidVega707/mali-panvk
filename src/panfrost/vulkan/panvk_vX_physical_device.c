@@ -587,7 +587,7 @@ panvk_per_arch(get_physical_device_features)(
       /* VK_EXT_extended_dynamic_state3 */
       .extendedDynamicState3TessellationDomainOrigin = false,
       .extendedDynamicState3DepthClampEnable = true,
-      .extendedDynamicState3PolygonMode = false,
+      .extendedDynamicState3PolygonMode = true,
       .extendedDynamicState3RasterizationSamples = true,
       .extendedDynamicState3SampleMask = true,
       .extendedDynamicState3AlphaToCoverageEnable = true,
