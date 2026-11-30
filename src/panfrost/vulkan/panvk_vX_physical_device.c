@@ -225,6 +225,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_separate_stencil_usage = true,
       .EXT_shader_atomic_float = true,
       .EXT_shader_atomic_float2 = true,
+      .EXT_shader_object = PAN_ARCH >= 9,
       .EXT_shader_demote_to_helper_invocation = true,
       .EXT_shader_image_atomic_int64 = PAN_ARCH >= 9,
       .EXT_shader_module_identifier = true,
@@ -586,7 +587,7 @@ panvk_per_arch(get_physical_device_features)(
       .extendedDynamicState2PatchControlPoints = true,
 
       /* VK_EXT_extended_dynamic_state3 */
-      .extendedDynamicState3TessellationDomainOrigin = false,
+      .extendedDynamicState3TessellationDomainOrigin = true,
       .extendedDynamicState3DepthClampEnable = true,
       .extendedDynamicState3PolygonMode = true,
       .extendedDynamicState3RasterizationSamples = true,
@@ -729,6 +730,7 @@ panvk_per_arch(get_physical_device_features)(
       .shaderModuleIdentifier = true,
 
       /* VK_EXT_shader_replicated_composites */
+      .shaderObject = PAN_ARCH >= 9,
       .shaderReplicatedComposites = true,
 
       /* VK_EXT_shader_uniform_buffer_unsized_array */
@@ -1362,7 +1364,7 @@ panvk_per_arch(get_physical_device_properties)(
       /* We do not currently support VK_EXT_shader_object but this is used
        * internally by vk_shader
        */
-      .shaderBinaryVersion = 0,
+      .shaderBinaryVersion = PAN_ARCH >= 9 ? 1 : 0,
 
       /* VK_KHR_maintenance7 */
       /* We don't implement VK_KHR_fragment_shading_rate */

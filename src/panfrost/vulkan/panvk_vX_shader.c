@@ -112,14 +112,14 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
       break;
    case nir_intrinsic_load_view_index:
       assert(b->shader->info.stage != MESA_SHADER_COMPUTE);
-      if (ctx->state->mv->view_mask == 0)
+      if (!ctx->state || !ctx->state->mv || ctx->state->mv->view_mask == 0)
          val = nir_imm_zero(b, 1, 32);
       else
          val = load_sysval(b, graphics, bit_size, layer_id);
       break;
 #else
    case nir_intrinsic_load_view_index:
-      if (ctx->state->mv->view_mask == 0) {
+      if (!ctx->state || !ctx->state->mv || ctx->state->mv->view_mask == 0) {
          val = nir_imm_zero(b, 1, 32);
          break;
       } else if (b->shader->info.stage == MESA_SHADER_VERTEX) {
@@ -2328,10 +2328,15 @@ panvk_compile_shader(struct panvk_device *dev,
       const unsigned cull_count = info->nir->info.cull_distance_array_size;
       /* Cull distances become indicators for the fragment shader, unless a geometry shader reads
        * them as they are. */
+      const bool next_emul_only =
+         (info->next_stage_mask & (VK_SHADER_STAGE_GEOMETRY_BIT |
+                                   VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)) &&
+         !(info->next_stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT);
       const bool feeds_emulation =
          inputs.vs_keep_clip_space ||
-         (PAN_ARCH >= 9 && (info->next_stage_mask & (VK_SHADER_STAGE_GEOMETRY_BIT |
-                                                     VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)));
+         (PAN_ARCH >= 9 && (state ? (info->next_stage_mask & (VK_SHADER_STAGE_GEOMETRY_BIT |
+                                                              VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT))
+                                  : next_emul_only));
       if (cull_count && !feeds_emulation) {
          NIR_PASS(_, info->nir, nir_lower_var_copies);
          NIR_PASS(_, info->nir, panvk_nir_lower_cull_vs, clip_count);
@@ -2355,7 +2360,8 @@ panvk_compile_shader(struct panvk_device *dev,
          info->nir->info.writes_memory;
       const bool poly = !feeds_emulation &&
                         (xfb_pt || vs_writes_mem ||
-                         vs_may_draw_polygon_mode(&dev->vk.enabled_features, state));
+                         vs_may_draw_polygon_mode(&dev->vk.enabled_features, state) ||
+                         (state == NULL && dev->vk.enabled_extensions.EXT_shader_object));
       static const enum panvk_vs_variant order[] = {PANVK_VS_VARIANT_POLY_REC,
                                                     PANVK_VS_VARIANT_HW};
 #else
@@ -3934,7 +3940,7 @@ panvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
 
    for (uint32_t i = 0; i < stage_count; i++) {
       struct panvk_shader *shader =
-         container_of(shaders[i], struct panvk_shader, vk);
+         shaders[i] ? container_of(shaders[i], struct panvk_shader, vk) : NULL;
 
       panvk_cmd_bind_shader(cmd, stages[i], shader);
    }

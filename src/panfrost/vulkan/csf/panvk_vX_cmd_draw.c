@@ -3810,9 +3810,12 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
    if (!gs_shader)
       return;
    const struct panvk_shader_variant *gs = panvk_shader_only_variant(gs_shader);
+   const struct panvk_shader_variant *hw_vs =
+      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
    const struct panvk_shader_variant *vs =
-      poly ? &cmdbuf->state.gfx.vs.shader->variants[PANVK_VS_VARIANT_POLY_REC]
-           : panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+      (poly || !hw_vs->gs.vs_for_gs)
+         ? &cmdbuf->state.gfx.vs.shader->variants[PANVK_VS_VARIANT_POLY_REC]
+         : hw_vs;
    const struct panvk_shader_variant *rast =
       poly ? &cmdbuf->state.gfx.vs.shader->variants[PANVK_VS_VARIANT_POLY_RAST]
            : panvk_shader_gs_rast_variant(gs_shader);
@@ -4159,7 +4162,10 @@ tess_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw, u
    if (!tcs_shader || !tes_shader || !dev->tess_heap)
       return;
 
-   const struct panvk_shader_variant *vs = panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+   const struct panvk_shader_variant *hw_vs = panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+   const struct panvk_shader_variant *vs =
+      hw_vs->gs.vs_for_gs ? hw_vs
+                          : &cmdbuf->state.gfx.vs.shader->variants[PANVK_VS_VARIANT_POLY_REC];
    const struct panvk_shader_variant *tcs = panvk_shader_only_variant(tcs_shader);
    const struct panvk_shader_variant *tes = panvk_shader_only_variant(tes_shader);
    const struct panvk_shader_variant *gs =
@@ -4779,7 +4785,7 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
    VkResult result;
 
    /* If there's no vertex shader, we can skip the draw. */
-   if (!panvk_priv_mem_check_alloc(vs->spd))
+   if (!vs || !panvk_priv_mem_check_alloc(vs->spd))
       return;
 
    if (!draw.indirect.buffer_dev_addr)
