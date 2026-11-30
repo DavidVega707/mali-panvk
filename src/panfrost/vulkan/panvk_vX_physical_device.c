@@ -224,6 +224,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
       .EXT_shader_atomic_float = true,
+      .EXT_shader_atomic_float2 = true,
       .EXT_shader_demote_to_helper_invocation = true,
       .EXT_shader_image_atomic_int64 = PAN_ARCH >= 9,
       .EXT_shader_module_identifier = true,
@@ -735,17 +736,23 @@ panvk_per_arch(get_physical_device_features)(
 
       /* VK_EXT_shader_atomic_float */
       .shaderBufferFloat32Atomics = true,
-      .shaderBufferFloat32AtomicAdd = false,
+      .shaderBufferFloat32AtomicAdd = true,
       .shaderBufferFloat64Atomics = false,
       .shaderBufferFloat64AtomicAdd = false,
       .shaderSharedFloat32Atomics = true,
-      .shaderSharedFloat32AtomicAdd = false,
+      .shaderSharedFloat32AtomicAdd = true,
       .shaderSharedFloat64Atomics = false,
       .shaderSharedFloat64AtomicAdd = false,
       .shaderImageFloat32Atomics = true,
-      .shaderImageFloat32AtomicAdd = false,
+      .shaderImageFloat32AtomicAdd = true,
       .sparseImageFloat32Atomics = has_sparse,
-      .sparseImageFloat32AtomicAdd = false,
+      .sparseImageFloat32AtomicAdd = has_sparse,
+
+      /* VK_EXT_shader_atomic_float2 */
+      .shaderBufferFloat32AtomicMinMax = true,
+      .shaderSharedFloat32AtomicMinMax = true,
+      .shaderImageFloat32AtomicMinMax = true,
+      .sparseImageFloat32AtomicMinMax = has_sparse,
 
       /* VK_EXT_shader_image_atomic_int64 */
       .shaderImageInt64Atomics = PAN_ARCH >= 9,

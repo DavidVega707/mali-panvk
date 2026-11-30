@@ -833,6 +833,20 @@ static bool pan_nir_lower_buf_image_access(nir_shader *nir, unsigned arch);
 static bool bi_should_idvs(nir_shader *nir, const struct pan_compile_inputs *inputs);
 static bool bifrost_nir_lower_vs_atomics(nir_shader *nir);
 
+static bool
+bi_atomic_supported(const nir_instr *instr, UNUSED const void *data)
+{
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (nir_intrinsic_atomic_op(intr)) {
+   case nir_atomic_op_fadd:
+   case nir_atomic_op_fmin:
+   case nir_atomic_op_fmax:
+      return false;
+   default:
+      return true;
+   }
+}
+
 void
 bifrost_postprocess_nir(nir_shader *nir,
                         const struct pan_compile_inputs *inputs,
@@ -923,6 +937,7 @@ bifrost_postprocess_nir(nir_shader *nir,
 
    NIR_PASS(_, nir, pan_nir_lower_tex, gpu_arch);
    NIR_PASS(_, nir, pan_nir_lower_image, gpu_arch);
+   NIR_PASS(_, nir, nir_lower_atomics, bi_atomic_supported);
 
    /* Remove useless movs left behind from lower_io_to_scalar/vectorize_io */
    NIR_PASS(_, nir, nir_opt_copy_prop);
