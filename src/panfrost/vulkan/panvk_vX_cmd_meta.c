@@ -532,6 +532,26 @@ bc_emu_barrier(struct panvk_cmd_buffer *cmdbuf)
 }
 
 static void
+bc_emu_post_barrier(struct panvk_cmd_buffer *cmdbuf)
+{
+   const VkMemoryBarrier2 barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                       VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                       VK_ACCESS_2_TRANSFER_READ_BIT,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &barrier,
+   };
+   panvk_per_arch(CmdPipelineBarrier2)(panvk_cmd_buffer_to_handle(cmdbuf), &dep);
+}
+
+static void
 bc_emu_transcode(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
                  const struct bc_emu_region *regions, uint32_t region_count)
 {
@@ -661,7 +681,7 @@ bc_emu_transcode(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
       vk_command_buffer_set_error(&cmdbuf->vk, result);
 
    /* The new plane 1 before anything samples it. */
-   bc_emu_barrier(cmdbuf);
+   bc_emu_post_barrier(cmdbuf);
 }
 
 /* Every mip level, layer and slice of a linear image, from what its plane 0 holds now. */
