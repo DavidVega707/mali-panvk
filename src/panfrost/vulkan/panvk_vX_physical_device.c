@@ -398,7 +398,7 @@ panvk_per_arch(get_physical_device_features)(
       .shaderInt64 = true,
       .shaderInt16 = true,
       .shaderResourceResidency = false,
-      .shaderResourceMinLod = false,
+      .shaderResourceMinLod = true,
       .sparseBinding = has_sparse,
       .sparseResidencyBuffer = has_sparse,
       .sparseResidencyImage2D = has_sparse,

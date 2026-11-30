@@ -170,6 +170,7 @@ pan_preprocess_nir(nir_shader *nir, unsigned arch)
       .lower_tg4_broadcom_swizzle = true,
       .lower_txd = arch < 6,
       .lower_txd_cube_map = true,
+      .lower_txd_clamp = true,
       .lower_invalid_implicit_lod = true,
    };
 
