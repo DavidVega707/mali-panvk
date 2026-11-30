@@ -7,6 +7,9 @@
 
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/spirv/nir_spirv.h"
+#include "util/simple_mtx.h"
+#include "pan_float64_spv.h"
 #include "panfrost/compiler/pan_compiler.h"
 #include "panfrost/compiler/pan_nir.h"
 #include "util/perf/cpu_trace.h"
@@ -18,6 +21,149 @@
 #include "bifrost_nir.h"
 #include "compiler.h"
 #include "../kraid/kraid.h"
+
+
+static bool
+bi_is_fp64_alu(const nir_instr *instr, UNUSED const void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   const nir_op_info *info = &nir_op_infos[alu->op];
+
+   if (alu->def.bit_size == 64 &&
+       nir_alu_type_get_base_type(info->output_type) == nir_type_float)
+      return true;
+
+   for (unsigned i = 0; i < info->num_inputs; i++) {
+      if (nir_src_bit_size(alu->src[i].src) == 64 &&
+          nir_alu_type_get_base_type(info->input_types[i]) == nir_type_float)
+         return true;
+   }
+   return false;
+}
+
+static bool
+bi_has_fp64_alu(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (bi_is_fp64_alu(instr, NULL))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+static unsigned
+bi_fp64_split_conv_cb(const nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return 0;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   const nir_op_info *info = &nir_op_infos[alu->op];
+   if (info->num_inputs != 1)
+      return 0;
+
+   unsigned dst_bits = alu->def.bit_size;
+   unsigned src_bits = nir_src_bit_size(alu->src[0].src);
+   nir_alu_type dst_type = nir_alu_type_get_base_type(info->output_type);
+   nir_alu_type src_type = nir_alu_type_get_base_type(info->input_types[0]);
+
+   if (src_bits == 64 && src_type == nir_type_float &&
+       dst_bits < 32 && dst_type != nir_type_bool)
+      return 32;
+   if (dst_bits == 64 && dst_type == nir_type_float &&
+       src_bits < 32 && src_type != nir_type_bool)
+      return 32;
+   return 0;
+}
+
+static void
+bi_softfp64_vtn_debug(void *private_data, enum nir_spirv_debug_level level,
+                      size_t spirv_offset, const char *message)
+{
+   if (level >= NIR_SPIRV_DEBUG_LEVEL_ERROR)
+      fprintf(stderr, "panfrost softfp64 spirv[%d] @%zu: %s\n", level, spirv_offset, message);
+}
+
+static const nir_shader *
+bi_get_softfp64_nir(const nir_shader_compiler_options *options)
+{
+   static simple_mtx_t mtx = SIMPLE_MTX_INITIALIZER;
+   static nir_shader *softfp64 = NULL;
+
+   simple_mtx_lock(&mtx);
+   if (!softfp64) {
+      static const struct spirv_to_nir_options spv_opts = {
+         .environment = NIR_SPIRV_VULKAN,
+         .create_library = true,
+         .debug = {
+            .func = bi_softfp64_vtn_debug,
+         },
+      };
+      nir_shader *s = spirv_to_nir(pan_float64_spv, ARRAY_SIZE(pan_float64_spv),
+                                   NULL, MESA_SHADER_VERTEX, "main",
+                                   &spv_opts, options);
+      if (s) {
+         nir_lower_variable_initializers(s, nir_var_function_temp);
+         nir_lower_returns(s);
+         nir_inline_functions(s);
+         nir_opt_deref(s);
+         nir_lower_indirect_derefs_to_if_else_trees(s, nir_var_function_temp, UINT32_MAX);
+         nir_lower_vars_to_ssa(s);
+         nir_opt_copy_prop(s);
+         nir_opt_constant_folding(s);
+         nir_opt_dce(s);
+         nir_validate_shader(s, "softfp64 library");
+         softfp64 = s;
+      }
+   }
+   simple_mtx_unlock(&mtx);
+   return softfp64;
+}
+
+static void
+bi_lower_fp64(nir_shader *nir)
+{
+   if (!bi_has_fp64_alu(nir))
+      return;
+
+   const nir_shader *softfp64 = bi_get_softfp64_nir(nir->options);
+   if (!softfp64)
+      return;
+
+   const nir_split_conversions_options split_opts = {
+      .callback = bi_fp64_split_conv_cb,
+   };
+   NIR_PASS(_, nir, nir_split_conversions, &split_opts);
+   NIR_PASS(_, nir, nir_lower_flrp, 64, false /* always_precise */);
+   NIR_PASS(_, nir, nir_opt_algebraic);
+   NIR_PASS(_, nir, nir_lower_alu_to_scalar, bi_is_fp64_alu, NULL);
+
+   /* Lower compound fp64 ops to basic fp64 ops before full software lowering */
+   NIR_PASS(_, nir, nir_lower_doubles, NULL,
+            nir_lower_ddiv | nir_lower_dmod | nir_lower_dsub | nir_lower_dceil);
+   NIR_PASS(_, nir, nir_lower_doubles, NULL,
+            nir_lower_drcp | nir_lower_dsqrt | nir_lower_drsq);
+   NIR_PASS(_, nir, nir_opt_algebraic);
+   NIR_PASS(_, nir, nir_lower_alu_to_scalar, bi_is_fp64_alu, NULL);
+
+   bool progress = false;
+   NIR_PASS(progress, nir, nir_lower_doubles, softfp64,
+            nir_lower_fp64_full_software);
+   if (progress) {
+      NIR_PASS(_, nir, nir_opt_deref);
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+}
 
 static bool
 bi_use_kraid(nir_shader *nir, unsigned arch)
@@ -1111,6 +1257,9 @@ bifrost_postprocess_nir(nir_shader *nir,
 
    /* Lower constant idiv before we lower 64-bit integers */
    NIR_PASS(_, nir, nir_opt_idiv_const, 8);
+
+   /* Lower 64-bit floats to software (int64/int32) before lowering int64 */
+   bi_lower_fp64(nir);
 
    /* Lower 64-bit integers */
    NIR_PASS(_, nir, nir_lower_64bit_phis);

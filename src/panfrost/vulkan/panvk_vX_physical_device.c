@@ -396,7 +396,7 @@ panvk_per_arch(get_physical_device_features)(
       /* Per fragment, see panvk_nir_lower_clip_cull_fs. */
       .shaderClipDistance = true,
       .shaderCullDistance = true,
-      .shaderFloat64 = false,
+      .shaderFloat64 = PAN_ARCH >= 9,
       .shaderInt64 = true,
       .shaderInt16 = true,
       .shaderResourceResidency = false,
