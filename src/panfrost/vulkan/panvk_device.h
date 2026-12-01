@@ -99,6 +99,10 @@ struct panvk_device {
       struct vk_shader *shader[2];
    } polygon_gs;
 
+   /* v9+: empty fragment shader lowered with depth-bounds discard for draws that have
+    * depthBoundsTestEnable=true without a user fragment shader, built lazily under polygon_gs.lock. */
+   struct vk_shader *depth_bounds_fs;
+
    /* v6/v7: the internal pass-through geometry shaders that capture the transform feedback of a
     * vertex shader with no geometry or tess stage after it, one per xfb layout and input
     * primitive class, built on first use (panvk_per_arch(xfb_passthrough_gs)). Under

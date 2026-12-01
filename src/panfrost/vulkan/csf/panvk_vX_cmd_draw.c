@@ -470,6 +470,36 @@ prepare_vs_desc(struct panvk_cmd_buffer *cmdbuf,
    return VK_SUCCESS;
 }
 
+static bool
+depth_bounds_active(const struct panvk_cmd_buffer *cmdbuf)
+{
+#if PAN_ARCH >= 9
+   const struct vk_dynamic_graphics_state *dyns =
+      &cmdbuf->vk.dynamic_graphics_state;
+
+   return !cmdbuf->state.gfx.vk_meta &&
+          (cmdbuf->state.gfx.render.bound_attachments &
+           MESA_VK_RP_ATTACHMENT_DEPTH_BIT) != 0 &&
+          dyns->ds.depth.bounds_test.enable &&
+          !dyns->rs.rasterizer_discard_enable;
+#else
+   return false;
+#endif
+}
+
+static inline const struct panvk_shader *
+get_draw_fs(const struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct panvk_shader *fs = get_fs(cmdbuf);
+
+   if (!fs && depth_bounds_active(cmdbuf)) {
+      fs = panvk_per_arch(depth_bounds_fs)(
+         to_panvk_device(cmdbuf->vk.base.device));
+   }
+
+   return fs;
+}
+
 static void
 emit_varying_descs(const struct panvk_cmd_buffer *cmdbuf,
                    struct mali_attribute_packed *descs)
@@ -477,7 +507,7 @@ emit_varying_descs(const struct panvk_cmd_buffer *cmdbuf,
    const struct panvk_shader_variant *vs =
       get_vs(cmdbuf);
    const struct panvk_shader_variant *fs =
-      panvk_shader_only_variant(get_fs(cmdbuf));
+      panvk_shader_only_variant(get_draw_fs(cmdbuf));
 
    const struct pan_varying_layout *vs_layout = &vs->info.varyings.formats;
    const struct pan_varying_layout *fs_format = &fs->info.varyings.formats;
@@ -521,10 +551,10 @@ emit_varying_descs(const struct panvk_cmd_buffer *cmdbuf,
 }
 
 static VkResult
-prepare_fs_driver_set(struct panvk_cmd_buffer *cmdbuf)
+prepare_fs_driver_set(struct panvk_cmd_buffer *cmdbuf,
+                      const struct panvk_shader *fs)
 {
-   const struct panvk_shader_desc_info *fs_desc_info =
-      &cmdbuf->state.gfx.fs.shader->desc_info;
+   const struct panvk_shader_desc_info *fs_desc_info = &fs->desc_info;
    struct panvk_shader_desc_state *fs_desc_state = &cmdbuf->state.gfx.fs.desc;
    const struct panvk_descriptor_state *desc_state =
       &cmdbuf->state.gfx.desc_state;
@@ -573,7 +603,7 @@ prepare_fs_desc(struct panvk_cmd_buffer *cmdbuf)
    if (!fs_desc_dirty(cmdbuf))
       return VK_SUCCESS;
 
-   const struct panvk_shader *fs = get_fs(cmdbuf);
+   const struct panvk_shader *fs = get_draw_fs(cmdbuf);
    struct panvk_shader_desc_state *fs_desc_state = &cmdbuf->state.gfx.fs.desc;
 
    if (!fs) {
@@ -584,7 +614,7 @@ prepare_fs_desc(struct panvk_cmd_buffer *cmdbuf)
    const struct panvk_descriptor_state *desc_state =
       &cmdbuf->state.gfx.desc_state;
 
-   VkResult result = prepare_fs_driver_set(cmdbuf);
+   VkResult result = prepare_fs_driver_set(cmdbuf, fs);
    if (result != VK_SUCCESS)
       return result;
 
@@ -601,7 +631,7 @@ prepare_descs(struct panvk_cmd_buffer *cmdbuf,
               const struct panvk_draw_info *draw)
 {
    const struct panvk_shader *vs = cmdbuf->state.gfx.vs.shader;
-   const struct panvk_shader *fs = get_fs(cmdbuf);
+   const struct panvk_shader *fs = get_draw_fs(cmdbuf);
    struct panvk_descriptor_state *desc_state =
       &cmdbuf->state.gfx.desc_state;
    VkResult result;
@@ -767,7 +797,7 @@ update_tls(struct panvk_cmd_buffer *cmdbuf)
    const struct panvk_shader_variant *vs =
       get_vs(cmdbuf);
    const struct panvk_shader_variant *fs =
-      panvk_shader_only_variant(get_fs(cmdbuf));
+      panvk_shader_only_variant(get_draw_fs(cmdbuf));
    struct cs_builder *b =
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
 
@@ -865,7 +895,7 @@ prepare_blend(struct panvk_cmd_buffer *cmdbuf)
    uint64_t bds_gpu;
    uint32_t bd_count = cmdbuf->state.gfx.render.fb.layout.rt_count;
    const struct panvk_shader_variant *fs =
-      panvk_shader_only_variant(get_fs(cmdbuf));
+      panvk_shader_only_variant(get_draw_fs(cmdbuf));
    VkResult result = build_blend(cmdbuf, fs, &bds_gpu);
    if (result != VK_SUCCESS)
       return result;
@@ -2291,7 +2321,7 @@ build_zsd(struct panvk_cmd_buffer *cmdbuf, struct pan_earlyzs_state earlyzs,
    bool test_s = has_stencil_att(cmdbuf) && ds->stencil.test_enable;
    bool test_z = has_depth_att(cmdbuf) && ds->depth.test_enable;
    const struct panvk_shader_variant *fs =
-      panvk_shader_only_variant(get_fs(cmdbuf));
+      panvk_shader_only_variant(get_draw_fs(cmdbuf));
 
    struct pan_ptr zsd = panvk_cmd_alloc_desc(cmdbuf, DEPTH_STENCIL);
    if (!zsd.gpu)
@@ -2474,6 +2504,7 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
    const struct vk_input_assembly_state *ia =
       &cmdbuf->vk.dynamic_graphics_state.ia;
 
+   bool depth_bounds = depth_bounds_active(cmdbuf);
    bool alpha_to_coverage = dyns->ms.alpha_to_coverage_enable;
    bool writes_z = writes_depth(cmdbuf);
    bool writes_s = writes_stencil(cmdbuf);
@@ -2486,7 +2517,8 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
          color_attachment_written_mask(fs, &dyns->cal, &dyns->cb);
       out->rt_read = color_attachment_read_mask(fs, &dyns->ial, rt_mask);
       shader_modifies_coverage = fs->info.fs.writes_coverage ||
-                                 fs->info.fs.can_discard || alpha_to_coverage;
+                                 fs->info.fs.can_discard || alpha_to_coverage ||
+                                 depth_bounds;
    }
 
    bool msaa = dyns->ms.rasterization_samples > 1;
@@ -2527,7 +2559,8 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
          cfg.allow_forward_pixel_to_kill =
             fs->info.fs.can_fpk && !(rt_mask & ~out->rt_written) &&
             !(out->rt_read & out->rt_written) && !alpha_to_coverage &&
-            !cmdbuf->state.gfx.cb.info.any_dest_read && !roa_color;
+            !cmdbuf->state.gfx.cb.info.any_dest_read && !roa_color &&
+            !depth_bounds;
 
          cfg.allow_forward_pixel_to_be_killed = !fs->info.writes_global;
 
@@ -2546,6 +2579,11 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
          out->earlyzs =
             pan_earlyzs_get(fs->fs.earlyzs_lut, writes_zs || oq,
                             alpha_to_coverage, zs_always_passes, zs_read);
+         if (depth_bounds) {
+            out->earlyzs.kill = MALI_PIXEL_KILL_FORCE_LATE;
+            out->earlyzs.update = MALI_PIXEL_KILL_FORCE_LATE;
+            out->earlyzs.shader_readonly_zs = false;
+         }
 
          cfg.pixel_kill_operation = (enum mali_pixel_kill)out->earlyzs.kill;
          cfg.zs_update_operation = (enum mali_pixel_kill)out->earlyzs.update;
@@ -2615,7 +2653,8 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
       cfg.write_mask = out->rt_written;
 #if PAN_ARCH >= 11
       if (fs) {
-         cfg.no_shader_depth_read = !z_attachment_read(fs, &dyns->ial);
+         cfg.no_shader_depth_read =
+            !z_attachment_read(fs, &dyns->ial) && !depth_bounds;
          cfg.no_shader_stencil_read = !s_attachment_read(fs, &dyns->ial);
       }
 #endif
@@ -2688,7 +2727,9 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
                      dyn_gfx_state_dirty(cmdbuf, COLOR_ATTACHMENT_MAP) ||
                      dyn_gfx_state_dirty(cmdbuf, CB_ATTACHMENT_COUNT) ||
                      dyn_gfx_state_dirty(cmdbuf, CB_COLOR_WRITE_ENABLES) ||
-                     dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS);
+                     dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||
+                     dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_BOUNDS_TEST_ENABLE) ||
+                     gfx_state_dirty(cmdbuf, RENDER_STATE);
 #if PAN_ARCH >= 13
    dcd2_dirty |= dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_COVERAGE_ENABLE) ||
                  dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_TEST_ENABLE) ||
@@ -2785,7 +2826,7 @@ set_tiler_idvs_flags(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
    const struct panvk_shader_variant *vs =
       get_vs(cmdbuf);
    const struct panvk_shader_variant *fs =
-      panvk_shader_only_variant(get_fs(cmdbuf));
+      panvk_shader_only_variant(get_draw_fs(cmdbuf));
    const struct vk_dynamic_graphics_state *dyns =
       &cmdbuf->vk.dynamic_graphics_state;
    const struct vk_rasterization_state *rs = &dyns->rs;
@@ -2870,7 +2911,7 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
    const struct panvk_shader_variant *vs =
       get_vs(cmdbuf);
    const struct panvk_shader_variant *fs =
-      panvk_shader_only_variant(get_fs(cmdbuf));
+      panvk_shader_only_variant(get_draw_fs(cmdbuf));
    ASSERTED bool idvs = vs->info.vs.idvs;
    VkResult result;
 
@@ -3822,7 +3863,7 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
    /* The layout of the emulation's output vertices: the geometry shader's own, or, for the
     * internal shaders, which copy their input through, the vertex shader's. */
    const struct panvk_shader_variant *out_rec = poly ? vs : gs;
-   const struct panvk_shader_variant *fs = panvk_shader_only_variant(get_fs(cmdbuf));
+   const struct panvk_shader_variant *fs = panvk_shader_only_variant(get_draw_fs(cmdbuf));
 
    if (!vs->gs.vs_for_gs || !panvk_priv_mem_check_alloc(gs->spd) ||
        !panvk_priv_mem_check_alloc(rast->code_mem))
@@ -4172,7 +4213,7 @@ tess_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw, u
       gs_shader ? panvk_shader_only_variant(gs_shader) : NULL;
    const struct panvk_shader_variant *rast =
       panvk_shader_gs_rast_variant(gs_shader ? gs_shader : tes_shader);
-   const struct panvk_shader_variant *fs = panvk_shader_only_variant(get_fs(cmdbuf));
+   const struct panvk_shader_variant *fs = panvk_shader_only_variant(get_draw_fs(cmdbuf));
 
    if (!vs->gs.vs_for_gs || !panvk_priv_mem_check_alloc(tcs->spd) ||
        !panvk_priv_mem_check_alloc(tes->spd) || (gs && !panvk_priv_mem_check_alloc(gs->spd)) ||
@@ -4766,7 +4807,7 @@ tess_draw_can_coalesce(const struct panvk_cmd_buffer *cmdbuf,
    const struct panvk_shader_variant *tes =
       panvk_shader_only_variant(cmdbuf->state.gfx.tess.tes);
    const struct panvk_shader_variant *fs =
-      panvk_shader_only_variant(get_fs(cmdbuf));
+      panvk_shader_only_variant(get_draw_fs(cmdbuf));
 
    if (!vs->gs.vs_for_gs || vs->gs.app_writes_memory || vs->gs.reads_instance_id ||
        tcs->gs.app_writes_memory || tcs->gs.reads_instance_id ||
@@ -6375,7 +6416,7 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
    const struct panvk_shader_variant *vs =
       get_vs(cmdbuf);
    const struct panvk_shader_variant *fs =
-      panvk_shader_only_variant(get_fs(cmdbuf));
+      panvk_shader_only_variant(get_draw_fs(cmdbuf));
    const struct panvk_shader_desc_info *vs_desc_info =
       &cmdbuf->state.gfx.vs.shader->desc_info;
    const struct panvk_shader_desc_info *fs_desc_info =

@@ -646,6 +646,18 @@ vs_may_draw_polygon_mode(const struct vk_features *features,
    return state->rs->polygon_mode != VK_POLYGON_MODE_FILL;
 }
 
+static bool
+fs_may_depth_bounds(const struct vk_graphics_pipeline_state *state)
+{
+   if (PAN_ARCH < 9)
+      return false;
+   if (!state || !state->ds)
+      return true;
+   if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_ENABLE))
+      return true;
+   return state->ds->depth.bounds_test.enable;
+}
+
 static void
 panvk_hash_state(struct vk_physical_device *device,
                  const struct vk_graphics_pipeline_state *state,
@@ -679,6 +691,11 @@ panvk_hash_state(struct vk_physical_device *device,
 
    const bool mediump_16bit = panvk_mediump_16bit();
    _mesa_blake3_update(&blake3_ctx, &mediump_16bit, sizeof(mediump_16bit));
+
+   if (PAN_ARCH >= 9 && (stages & VK_SHADER_STAGE_FRAGMENT_BIT)) {
+      const bool depth_bounds = fs_may_depth_bounds(state);
+      _mesa_blake3_update(&blake3_ctx, &depth_bounds, sizeof(depth_bounds));
+   }
 
    if (PAN_ARCH >= 9 && (stages & VK_SHADER_STAGE_VERTEX_BIT)) {
       const bool poly = vs_may_draw_polygon_mode(enabled_features, state);
@@ -2218,6 +2235,37 @@ panvk_nir_lower_clip_cull_fs(nir_shader *nir, unsigned clip_count, unsigned cull
    return true;
 }
 
+static bool
+panvk_nir_lower_depth_bounds_fs(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+
+   nir_def *enable = load_sysval(&b, graphics, 32, fs.depth_bounds.enable);
+   nir_push_if(&b, nir_ine_imm(&b, enable, 0));
+   {
+      nir_io_semantics iosem = {
+         .location = FRAG_RESULT_DEPTH,
+         .num_slots = 1,
+      };
+      nir_def *depth = nir_load_tile_pan(
+         &b, 1, 32,
+         pan_nir_tile_location_sample(&b, FRAG_RESULT_DEPTH, nir_load_sample_id(&b)),
+         pan_nir_tile_default_coverage(&b),
+         nir_imm_int(&b, 0), .dest_type = nir_type_float32,
+         .io_semantics = iosem);
+      nir_def *min_z = load_sysval(&b, graphics, 32, fs.depth_bounds.min);
+      nir_def *max_z = load_sysval(&b, graphics, 32, fs.depth_bounds.max);
+      nir_def *out_of_bounds =
+         nir_ior(&b, nir_flt(&b, depth, min_z), nir_flt(&b, max_z, depth));
+      nir_discard_if(&b, out_of_bounds);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_progress(true, impl, nir_metadata_none);
+   return true;
+}
+
 /* A vertex shader whose transform feedback the pass-through geometry shader can capture when no
  * geometry or tess stage follows it (panvk_per_arch(xfb_passthrough_gs)). It is compiled for the
  * emulation (clip space), so every draw with it alone goes that way, capturing or not. */
@@ -2530,6 +2578,8 @@ panvk_compile_shader(struct panvk_device *dev,
       NIR_PASS(_, nir, panvk_nir_lower_clip_cull_fs, prev_clip_count, prev_cull_count);
       if (prev_gs_viewport)
          NIR_PASS(_, nir, panvk_nir_lower_viewport_scissor_fs);
+      if (fs_may_depth_bounds(state))
+         NIR_PASS(_, nir, panvk_nir_lower_depth_bounds_fs);
 
       /* Lower input intrinsics for fragment shaders early to get the max
        * number of varying loads, as this number is required during descriptor
@@ -4164,6 +4214,26 @@ panvk_per_arch(polygon_mode_gs)(struct panvk_device *dev, bool points)
 
    return dev->polygon_gs.shader[points]
              ? container_of(dev->polygon_gs.shader[points], struct panvk_shader, vk)
+             : NULL;
+}
+
+struct panvk_shader *
+panvk_per_arch(depth_bounds_fs)(struct panvk_device *dev)
+{
+   simple_mtx_lock(&dev->polygon_gs.lock);
+   if (!dev->depth_bounds_fs) {
+      const nir_shader_compiler_options *opts =
+         pan_get_nir_shader_compiler_options(PAN_ARCH, MESA_SHADER_FRAGMENT, false);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, opts,
+                                                     "panvk_depth_bounds_fs");
+      struct panvk_shader *shader;
+      if (panvk_per_arch(create_shader)(dev, b.shader, &shader) == VK_SUCCESS)
+         dev->depth_bounds_fs = &shader->vk;
+   }
+   simple_mtx_unlock(&dev->polygon_gs.lock);
+
+   return dev->depth_bounds_fs
+             ? container_of(dev->depth_bounds_fs, struct panvk_shader, vk)
              : NULL;
 }
 

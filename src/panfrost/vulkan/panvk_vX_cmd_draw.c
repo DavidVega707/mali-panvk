@@ -1044,6 +1044,25 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
    if (dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP))
       prepare_iam_sysvals(cmdbuf, dirty_sysvals);
 
+#if PAN_ARCH >= 9
+   if (dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_BOUNDS_TEST_ENABLE) ||
+       dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_BOUNDS_TEST_BOUNDS) ||
+       gfx_state_dirty(cmdbuf, RENDER_STATE)) {
+      const struct vk_depth_stencil_state *ds =
+         &cmdbuf->vk.dynamic_graphics_state.ds;
+      const bool active =
+         (cmdbuf->state.gfx.render.bound_attachments &
+          MESA_VK_RP_ATTACHMENT_DEPTH_BIT) != 0 &&
+         ds->depth.bounds_test.enable;
+      set_gfx_sysval(cmdbuf, dirty_sysvals, fs.depth_bounds.enable,
+                     active ? 1u : 0u);
+      set_gfx_sysval(cmdbuf, dirty_sysvals, fs.depth_bounds.min,
+                     ds->depth.bounds_test.min);
+      set_gfx_sysval(cmdbuf, dirty_sysvals, fs.depth_bounds.max,
+                     ds->depth.bounds_test.max);
+   }
+#endif
+
    prepare_gs_viewports(cmdbuf, dirty_sysvals);
 
    const struct panvk_shader_variant *vs =

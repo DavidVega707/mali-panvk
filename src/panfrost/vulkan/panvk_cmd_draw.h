@@ -569,6 +569,10 @@ fs_required(const struct panvk_cmd_graphics_state *state,
    if (fs_info->outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK))
       return true;
 
+   if (PAN_ARCH >= 9 && dyn_state->ds.depth.bounds_test.enable &&
+       (state->render.bound_attachments & MESA_VK_RP_ATTACHMENT_DEPTH_BIT))
+      return true;
+
    /* If depth is written and not implied we need to execute.
     * TODO: Predicate on Z/S writes being enabled */
    return (fs_info->fs.writes_depth || fs_info->fs.writes_stencil);
@@ -600,11 +604,13 @@ cached_fs_required(ASSERTED const struct panvk_cmd_graphics_state *state,
 
 #define fs_user_dirty(__cmdbuf)                                                \
    (gfx_state_dirty(cmdbuf, FS) ||                                             \
+    (!(__cmdbuf)->state.gfx.fs.shader && gfx_state_dirty(cmdbuf, RENDER_STATE)) || \
     dyn_gfx_state_dirty(cmdbuf, RS_RASTERIZER_DISCARD_ENABLE) ||               \
     dyn_gfx_state_dirty(cmdbuf, CB_ATTACHMENT_COUNT) ||                        \
     dyn_gfx_state_dirty(cmdbuf, CB_COLOR_WRITE_ENABLES) ||                     \
     dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||                             \
-    dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_COVERAGE_ENABLE))
+    dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_COVERAGE_ENABLE) ||                \
+    dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_BOUNDS_TEST_ENABLE))
 
 /* After a draw, all dirty flags are cleared except the FS dirty flag which
  * needs to be set again if the draw didn't use the fragment shader. */

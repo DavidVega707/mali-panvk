@@ -357,7 +357,7 @@ panvk_per_arch(get_physical_device_features)(
       /* An internal geometry shader draws the lines or points (polygon_mode_gs); on v9+ between
        * the vertex shader's PANVK_VS_VARIANT_POLY_* variants. */
       .fillModeNonSolid = true,
-      .depthBounds = false,
+      .depthBounds = PAN_ARCH >= 9,
       .wideLines = true,
       .largePoints = true,
       /* blend shaders force alpha to one (panvk_vX_blend.c), JM and CSF */

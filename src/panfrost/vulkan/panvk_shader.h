@@ -176,6 +176,12 @@ struct panvk_graphics_sysvals {
       /* PANVK_GS_MAX_VIEWPORTS x {min x, min y, max x, max y} in pixels, max exclusive: the
        * scissor of each viewport a geometry shader can name. 0 when none does. */
       aligned_u64 viewport_rects;
+      struct {
+         float min;
+         float max;
+         uint32_t enable;
+         uint32_t _pad;
+      } depth_bounds;
    } fs;
 
    struct panvk_input_attachment_info iam[INPUT_ATTACHMENT_MAP_SIZE];
@@ -724,6 +730,7 @@ VkResult panvk_per_arch(create_shader)(
    struct panvk_device *dev, nir_shader *nir, struct panvk_shader **shader_out);
 
 struct panvk_shader *panvk_per_arch(polygon_mode_gs)(struct panvk_device *dev, bool points);
+struct panvk_shader *panvk_per_arch(depth_bounds_fs)(struct panvk_device *dev);
 struct panvk_shader *panvk_per_arch(xfb_passthrough_gs)(struct panvk_device *dev,
                                                         const struct panvk_shader_variant *vs,
                                                         enum mesa_prim prim);

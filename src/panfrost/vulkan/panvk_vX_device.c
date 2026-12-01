@@ -960,6 +960,8 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
       if (device->polygon_gs.shader[i])
          vk_shader_destroy(&device->vk, device->polygon_gs.shader[i], NULL);
    }
+   if (device->depth_bounds_fs)
+      vk_shader_destroy(&device->vk, device->depth_bounds_fs, NULL);
    panvk_per_arch(destroy_xfb_passthrough_gs)(device);
    simple_mtx_destroy(&device->polygon_gs.lock);
 
