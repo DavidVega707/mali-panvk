@@ -1604,7 +1604,16 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
    struct panvk_cmd_buffer *refresh =
       vk_submit->command_buffer_count ? panvk_per_arch(bc_emu_refresh_begin)(dev) : NULL;
    const uint32_t nr_cmdbufs = vk_submit->command_buffer_count + (refresh ? 1 : 0);
-   struct panvk_cmd_buffer *cmdbufs[nr_cmdbufs ? nr_cmdbufs : 1];
+   struct panvk_cmd_buffer *stack_cmdbufs[64];
+   struct panvk_cmd_buffer **cmdbufs = stack_cmdbufs;
+   if (nr_cmdbufs > ARRAY_SIZE(stack_cmdbufs)) {
+      cmdbufs = malloc(nr_cmdbufs * sizeof(*cmdbufs));
+      if (!cmdbufs) {
+         if (refresh)
+            panvk_per_arch(bc_emu_refresh_end)(dev, refresh, NULL, 0);
+         return vk_queue_set_lost(&queue->vk, "out of memory submitting");
+      }
+   }
    if (refresh)
       cmdbufs[0] = refresh;
    for (uint32_t i = 0; i < vk_submit->command_buffer_count; i++)
@@ -1618,6 +1627,8 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
    if (!calls || !d) {
       free(calls);
       free(d);
+      if (cmdbufs != stack_cmdbufs)
+         free(cmdbufs);
       if (refresh)
          panvk_per_arch(bc_emu_refresh_end)(dev, refresh, NULL, 0);
       return vk_queue_set_lost(&queue->vk, "out of memory submitting");
@@ -1675,6 +1686,8 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
                                 BITFIELD_MASK(PANVK_SUBQUEUE_COUNT), wait_seq, prior_waits,
                                 panvk_kbase_csf_done, d);
    free(calls);
+   if (cmdbufs != stack_cmdbufs)
+      free(cmdbufs);
    if (refresh)
       panvk_per_arch(bc_emu_refresh_end)(dev, refresh, queue->kbase_group, seq);
    if (!seq) {
