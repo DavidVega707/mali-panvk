@@ -573,6 +573,7 @@ struct panvk_cmd_buffer {
       struct panvk_tls_state tls;
       bool contains_timestamp_queries;
       bool uses_poly_heap;
+      bool frag_ro_l1_clean;
 
       struct panvk_cond_render_state cond_render;
    } state;

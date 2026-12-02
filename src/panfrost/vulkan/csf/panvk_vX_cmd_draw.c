@@ -4836,6 +4836,8 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
    if (!vs || !panvk_priv_mem_check_alloc(vs->spd))
       return;
 
+   cmdbuf->state.frag_ro_l1_clean = false;
+
    if (!draw.indirect.buffer_dev_addr)
       panvk_stats_add_draw(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state, &draw);
 
@@ -5673,6 +5675,8 @@ flush_tiling(struct panvk_cmd_buffer *cmdbuf)
    if (!cmdbuf->state.gfx.render.tiler && !inherits_render_ctx(cmdbuf))
       return;
 
+   cmdbuf->state.frag_ro_l1_clean = false;
+
    /* Flush the tiling operations and signal the internal sync object. */
    cs_finish_tiling(b);
 
@@ -5939,6 +5943,7 @@ cs_emit_static_fragment_state(struct cs_builder *b,
 static VkResult
 issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
 {
+   cmdbuf->state.frag_ro_l1_clean = false;
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    const struct cs_tracing_ctx *tracing_ctx =
       &cmdbuf->state.cs[PANVK_SUBQUEUE_FRAGMENT].tracing;
@@ -6320,6 +6325,7 @@ panvk_per_arch(CmdEndRendering2KHR)(
    if (!suspending) {
       /* If no draw was performed, we should ensure sample count is valid and that we emit tile size */
       panvk_per_arch(cmd_select_tile_size)(cmdbuf);
+      cmdbuf->state.frag_ro_l1_clean = false;
 
       const struct pan_fb_load *fb_load = &cmdbuf->state.gfx.render.fb.load;
       bool clear = fb_load->z.in_bounds_load == PAN_FB_LOAD_CLEAR ||

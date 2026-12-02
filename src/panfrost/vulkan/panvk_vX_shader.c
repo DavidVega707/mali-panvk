@@ -584,46 +584,83 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
    }
 }
 
-/* Float colour outputs can reach the blend unit as f16 when every colour
- * attachment is UNORM/SRGB with at most 8 bits per channel: f16 keeps 11
- * mantissa bits, so the stored value moves by at most one LSB (the same
- * trade AMD makes with its FP16 export for 8-bit targets). It halves the
- * BLEND staging registers, worth ~13% of blended fill on the G725 (v10+ only,
- * where it was measured). Needs the formats at compile time, so shader
- * objects and FS-only libraries keep f32.
- */
 static bool
-panvk_fs_color_f16(const struct vk_graphics_pipeline_state *state)
+vk_format_is_f16_export_safe(VkFormat vkfmt)
+{
+   switch (vkfmt) {
+   case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+   case VK_FORMAT_R16_SFLOAT:
+   case VK_FORMAT_R16G16_SFLOAT:
+   case VK_FORMAT_R16G16B16A16_SFLOAT:
+      return true;
+   default:
+      break;
+   }
+
+   const struct util_format_description *desc =
+      util_format_description(vk_format_to_pipe_format(vkfmt));
+   if (!desc || !desc->is_unorm)
+      return false;
+   for (unsigned c = 0; c < desc->nr_channels; c++) {
+      if (desc->channel[c].size > 8)
+         return false;
+   }
+   return true;
+}
+
+/* Float colour outputs can reach the blend unit as f16 when the target
+ * attachment is UNORM/SRGB <= 8 bits per channel or an exact-f16-range float
+ * format (B10G11R11_UFLOAT, R16*_SFLOAT): f16 keeps 11 mantissa bits (and 5
+ * exponent bits), halving BLEND staging registers per RT in MRT passes. Needs
+ * the formats at compile time, so shader objects and FS-only libraries return 0.
+ */
+static uint32_t
+panvk_fs_color_f16_mask(const struct vk_graphics_pipeline_state *state)
 {
    if (PAN_ARCH < 10 || !state || !state->rp ||
        !vk_render_pass_state_has_attachment_info(state->rp))
-      return false;
+      return 0;
 
-   bool any = false;
+   if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP)) {
+      bool any = false;
+      for (unsigned i = 0; i < state->rp->color_attachment_count; i++) {
+         VkFormat vkfmt = state->rp->color_attachment_formats[i];
+         if (vkfmt == VK_FORMAT_UNDEFINED)
+            continue;
+         if (!vk_format_is_f16_export_safe(vkfmt))
+            return 0;
+         any = true;
+      }
+      return any ? BITFIELD_MASK(MAX_RTS) : 0;
+   }
+
+   uint32_t mask = 0;
    for (unsigned i = 0; i < state->rp->color_attachment_count; i++) {
       VkFormat vkfmt = state->rp->color_attachment_formats[i];
       if (vkfmt == VK_FORMAT_UNDEFINED)
          continue;
 
-      const struct util_format_description *desc =
-         util_format_description(vk_format_to_pipe_format(vkfmt));
-      if (!desc || !desc->is_unorm)
-         return false;
-      for (unsigned c = 0; c < desc->nr_channels; c++) {
-         if (desc->channel[c].size > 8)
-            return false;
-      }
-      any = true;
+      uint8_t loc = state->cal ? state->cal->color_map[i] : i;
+      if (loc < MAX_RTS && vk_format_is_f16_export_safe(vkfmt))
+         mask |= BITFIELD_BIT(loc);
    }
-   return any;
+   return mask;
 }
 
 static bool
 lower_fs_color_f16(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    if (intr->intrinsic != nir_intrinsic_store_output ||
-       nir_intrinsic_src_type(intr) != nir_type_float32 ||
-       nir_intrinsic_io_semantics(intr).location < FRAG_RESULT_DATA0)
+       nir_intrinsic_src_type(intr) != nir_type_float32)
+      return false;
+
+   unsigned location = nir_intrinsic_io_semantics(intr).location;
+   if (location < FRAG_RESULT_DATA0)
+      return false;
+
+   const uint32_t f16_mask = *(const uint32_t *)data;
+   unsigned loc = location - FRAG_RESULT_DATA0;
+   if (loc >= MAX_RTS || !(f16_mask & BITFIELD_BIT(loc)))
       return false;
 
    b->cursor = nir_before_instr(&intr->instr);
@@ -684,8 +721,9 @@ panvk_hash_state(struct vk_physical_device *device,
          _mesa_blake3_update(&blake3_ctx, state->ial, sizeof(*state->ial));
 
       if (stages & VK_SHADER_STAGE_FRAGMENT_BIT) {
-         const bool color_f16 = panvk_fs_color_f16(state);
-         _mesa_blake3_update(&blake3_ctx, &color_f16, sizeof(color_f16));
+         const uint32_t color_f16_mask = panvk_fs_color_f16_mask(state);
+         _mesa_blake3_update(&blake3_ctx, &color_f16_mask,
+                             sizeof(color_f16_mask));
       }
    }
 
@@ -2595,9 +2633,10 @@ panvk_compile_shader(struct panvk_device *dev,
 
       nir_assign_io_var_locations(nir, nir_var_shader_out);
       panvk_lower_nir_io(nir);
-      if (panvk_fs_color_f16(state))
+      uint32_t color_f16_mask = panvk_fs_color_f16_mask(state);
+      if (color_f16_mask)
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_fs_color_f16,
-                  nir_metadata_control_flow, NULL);
+                  nir_metadata_control_flow, &color_f16_mask);
 
       /* Lower FS outputs now so that we can lower load_blend_descriptor_pan
        * to a driver-provided FAU instead of using the blend descriptors

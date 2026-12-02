@@ -113,6 +113,7 @@ meta_compute_start(struct panvk_cmd_buffer *cmdbuf,
    save_ctx->cond_render_inherited = cmdbuf->state.cond_render.inherited;
    cmdbuf->state.cond_render.enabled = false;
    cmdbuf->state.cond_render.inherited = false;
+   cmdbuf->state.frag_ro_l1_clean = false;
 #endif
 
 #if PAN_ARCH >= 10
@@ -217,6 +218,7 @@ meta_gfx_start(struct panvk_cmd_buffer *cmdbuf,
    save_ctx->cond_render_inherited = cmdbuf->state.cond_render.inherited;
    cmdbuf->state.cond_render.enabled = false;
    cmdbuf->state.cond_render.inherited = false;
+   cmdbuf->state.frag_ro_l1_clean = false;
 #endif
 
 #if PAN_ARCH >= 10

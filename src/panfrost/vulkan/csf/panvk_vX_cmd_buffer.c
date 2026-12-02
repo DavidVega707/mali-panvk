@@ -548,8 +548,23 @@ collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
       /* skip the tiler subqueue self-wait because we use the same
        * scoreboard slot for the idvs jobs
        */
-      wait_masks[PANVK_SUBQUEUE_VERTEX_TILER] &=
-         ~BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
+      if (wait_masks[PANVK_SUBQUEUE_VERTEX_TILER] &
+          BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER)) {
+         /* the self-wait is still needed to synchronize across subqueues
+          * though, so we can't drop it if any other subqueues wait on the
+          * tiler subqueue
+          */
+         bool self_wait_needed = false;
+         for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+            if (i != PANVK_SUBQUEUE_VERTEX_TILER)
+               self_wait_needed |=
+                  wait_masks[i] & BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
+         }
+
+         if (!self_wait_needed)
+            wait_masks[PANVK_SUBQUEUE_VERTEX_TILER] &=
+               ~BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
+      }
    }
 
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
@@ -704,6 +719,7 @@ emit_barrier_insert_waits(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
 static void
 emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
 {
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    uint32_t wait_subqueue_mask = 0;
    uint32_t utrace_subqueue_mask = 0;
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
@@ -713,6 +729,48 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
       assert(!(deps.dst[i].wait_subqueue_mask & BITFIELD_BIT(i)));
 
       wait_subqueue_mask |= deps.dst[i].wait_subqueue_mask;
+   }
+
+   /* Opt C: if the fragment subqueue already drained all iters and invalidated RO
+    * L1 caches (e.g., at pass end barrier) and no GPU work was recorded since,
+    * skip redundant FRAGMENT-only RO L1 barriers (e.g., CmdBeginRendering LOAD). */
+   if (cmdbuf->state.frag_ro_l1_clean && !deps.needs_fb_barrier &&
+       wait_subqueue_mask == 0 && !deps.dst[PANVK_SUBQUEUE_FRAGMENT].conditional &&
+       deps.src[PANVK_SUBQUEUE_FRAGMENT].cache_flush.l2 == MALI_CS_FLUSH_MODE_NONE &&
+       deps.src[PANVK_SUBQUEUE_FRAGMENT].cache_flush.lsc == MALI_CS_FLUSH_MODE_NONE &&
+       deps.src[PANVK_SUBQUEUE_FRAGMENT].cache_flush.others == MALI_CS_OTHER_FLUSH_MODE_INVALIDATE) {
+      bool other_subqueues_nop = true;
+      for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+         if (i != PANVK_SUBQUEUE_FRAGMENT &&
+             (deps.src[i].wait_sb_mask != 0 ||
+              !panvk_cache_flush_is_nop(&deps.src[i].cache_flush))) {
+            other_subqueues_nop = false;
+            break;
+         }
+      }
+      if (other_subqueues_nop)
+         return;
+   }
+
+   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+      /* Opt A: If this subqueue only invalidates RO L1 caches on the consumer side after
+       * waiting on producer subqueue(s) that already invalidate RO L1 before signaling,
+       * skip the redundant flush + IMM_FLUSH stall on this subqueue. */
+      if (deps.src[i].wait_sb_mask == 0 &&
+          deps.src[i].cache_flush.l2 == MALI_CS_FLUSH_MODE_NONE &&
+          deps.src[i].cache_flush.lsc == MALI_CS_FLUSH_MODE_NONE &&
+          deps.src[i].cache_flush.others == MALI_CS_OTHER_FLUSH_MODE_INVALIDATE &&
+          deps.dst[i].wait_subqueue_mask != 0) {
+         bool covered = true;
+         u_foreach_bit(j, deps.dst[i].wait_subqueue_mask) {
+            if (deps.src[j].cache_flush.others != MALI_CS_OTHER_FLUSH_MODE_INVALIDATE) {
+               covered = false;
+               break;
+            }
+         }
+         if (covered)
+            deps.src[i].cache_flush.others = MALI_CS_OTHER_FLUSH_MODE_NONE;
+      }
 
       if (deps.src[i].wait_sb_mask || deps.dst[i].wait_subqueue_mask ||
           !panvk_cache_flush_is_nop(&deps.src[i].cache_flush))
@@ -792,6 +850,14 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
       panvk_per_arch(panvk_instr_end_work)(
          i, cmdbuf, PANVK_INSTR_WORK_TYPE_BARRIER, &info);
    }
+
+   cmdbuf->state.frag_ro_l1_clean =
+      !deps.needs_fb_barrier &&
+      deps.src[PANVK_SUBQUEUE_FRAGMENT].wait_sb_mask == dev->csf.sb.all_iters_mask &&
+      deps.src[PANVK_SUBQUEUE_FRAGMENT].cache_flush.others == MALI_CS_OTHER_FLUSH_MODE_INVALIDATE &&
+      deps.dst[PANVK_SUBQUEUE_FRAGMENT].wait_subqueue_mask == 0 &&
+      !cmdbuf->state.cond_render.enabled &&
+      !cmdbuf->state.cond_render.inherited;
 }
 
 void
@@ -835,6 +901,7 @@ panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
          emit_barrier_csf(cmdbuf, post);
       }
 
+      cmdbuf->state.frag_ro_l1_clean = false;
       return;
    }
 
@@ -851,8 +918,10 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
 
    panvk_per_arch(add_cs_deps)(cmdbuf, pDependencyInfo, &deps, false);
 
-   if (deps.needs_fb_barrier)
+   if (deps.needs_fb_barrier) {
       panvk_per_arch(cmd_fb_barrier)(cmdbuf);
+      cmdbuf->state.frag_ro_l1_clean = false;
+   }
 
    uint32_t max_crc_count = pDependencyInfo->imageMemoryBarrierCount;
    STACK_ARRAY(uint64_t, crc_addrs, max_crc_count);
@@ -1187,6 +1256,7 @@ panvk_cmd_invalidate_state(struct panvk_cmd_buffer *cmdbuf)
 
    vk_dynamic_graphics_state_dirty_all(&cmdbuf->vk.dynamic_graphics_state);
    gfx_state_set_all_dirty(cmdbuf);
+   cmdbuf->state.frag_ro_l1_clean = false;
 }
 
 VKAPI_ATTR void VKAPI_CALL

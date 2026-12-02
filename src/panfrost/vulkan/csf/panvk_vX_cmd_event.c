@@ -175,6 +175,8 @@ cmd_wait_event(struct panvk_cmd_buffer *cmdbuf, struct panvk_event *event,
 {
    struct panvk_cs_deps deps = {0};
 
+   cmdbuf->state.frag_ro_l1_clean = false;
+
    panvk_per_arch(add_cs_deps)(cmdbuf, info, &deps, false);
 
    STACK_ARRAY(uint64_t, crc_addrs, info->imageMemoryBarrierCount);

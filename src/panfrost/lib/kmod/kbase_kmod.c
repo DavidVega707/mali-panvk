@@ -755,6 +755,18 @@ kbase_import_dmabuf_into_bo(struct pan_kmod_dev *dev, struct kbase_kmod_bo *bo,
       if (!ret)
          import_40 = true;
    }
+   if (ret) {
+      memset(&req, 0, sizeof(req));
+      req.in.flags = 0xfull | BASE_MEM_SAME_VA | BASE_MEM_IMPORT_SHARED;
+      if (flags & PAN_KMOD_BO_FLAG_WB_MMAP)
+         req.in.flags |= BASE_MEM_CACHED_CPU;
+      if (kbase_dev->csf && (flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED))
+         req.in.flags |= BASE_MEM_UNCACHED_GPU;
+      req.in.phandle = (uint64_t)(uintptr_t)&dmabuf;
+      req.in.type = BASE_MEM_IMPORT_TYPE_UMM;
+      ret = pan_kmod_ioctl(dev->fd, import_40 ? KBASE_IOCTL_MEM_IMPORT_40
+                                              : KBASE_IOCTL_MEM_IMPORT, &req);
+   }
    if (ret)
       return false;
 

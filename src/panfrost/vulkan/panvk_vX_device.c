@@ -663,7 +663,12 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
    device->vk.shader_ops = &panvk_per_arch(device_shader_ops);
    device->vk.check_status = panvk_device_check_status;
    device->vk.get_timestamp = panvk_device_get_timestamp;
-   device->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
+   /* drm syncobj payload copies do not exist on kbase: leave NULL so the runtime
+    * (vk_android.c, wsi) falls back to a plain QueueSubmit2. */
+   device->vk.copy_sync_payloads =
+      pan_kmod_dev_is_kbase(physical_device->kmod.dev)
+         ? NULL
+         : vk_drm_syncobj_copy_payloads;
 
    device->kmod.allocator = (struct pan_kmod_allocator){
       .zalloc = panvk_kmod_zalloc,
