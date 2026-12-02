@@ -411,7 +411,7 @@ panvk_per_arch(get_physical_device_features)(
       .sparseResidency16Samples = false,
       .sparseResidencyAliased = false, /* https://gitlab.freedesktop.org/panfrost/mesa/-/issues/237 */
       .variableMultisampleRate = PAN_ARCH >= 10,
-      .inheritedQueries = false,
+      .inheritedQueries = PAN_ARCH >= 10,
 
       /* Vulkan 1.1 */
       .storageBuffer16BitAccess = true,

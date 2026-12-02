@@ -2459,10 +2459,11 @@ wrap_prev_oq(struct panvk_cmd_buffer *cmdbuf)
    return VK_SUCCESS;
 }
 
-static VkResult
-prepare_oq(struct panvk_cmd_buffer *cmdbuf)
+VkResult
+panvk_per_arch(cmd_prepare_oq)(struct panvk_cmd_buffer *cmdbuf)
 {
-   if (!gfx_state_dirty(cmdbuf, OQ) ||
+   if (cmdbuf->state.gfx.occlusion_query.inherited ||
+       !gfx_state_dirty(cmdbuf, OQ) ||
        cmdbuf->state.gfx.occlusion_query.mode == MALI_OCCLUSION_MODE_DISABLED ||
        cmdbuf->state.gfx.occlusion_query.syncobj ==
           cmdbuf->state.gfx.render.oq.last)
@@ -2480,6 +2481,12 @@ prepare_oq(struct panvk_cmd_buffer *cmdbuf)
    cmdbuf->state.gfx.render.oq.last =
       cmdbuf->state.gfx.occlusion_query.syncobj;
    return VK_SUCCESS;
+}
+
+static VkResult
+prepare_oq(struct panvk_cmd_buffer *cmdbuf)
+{
+   return panvk_per_arch(cmd_prepare_oq)(cmdbuf);
 }
 
 struct panvk_dcd_flags {

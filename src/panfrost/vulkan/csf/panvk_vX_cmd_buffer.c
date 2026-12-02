@@ -1138,14 +1138,24 @@ panvk_per_arch(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
    panvk_per_arch(cmd_inherit_render_state)(cmdbuf, pBeginInfo);
    panvk_per_arch(cmd_inherit_desc_heaps)(cmdbuf, pBeginInfo);
 
-   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
+       pBeginInfo->pInheritanceInfo) {
+      const VkCommandBufferInheritanceInfo *inh = pBeginInfo->pInheritanceInfo;
       const VkCommandBufferInheritanceConditionalRenderingInfoEXT *cond_info =
          vk_find_struct_const(
-            pBeginInfo->pInheritanceInfo->pNext,
+            inh->pNext,
             COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT);
 
       if (cond_info && cond_info->conditionalRenderingEnable)
          cmdbuf->state.cond_render.inherited = true;
+
+      if (inh->occlusionQueryEnable) {
+         cmdbuf->state.gfx.occlusion_query.inherited = true;
+         cmdbuf->state.gfx.occlusion_query.mode = MALI_OCCLUSION_MODE_COUNTER;
+      }
+
+      if (inh->pipelineStatistics)
+         cmdbuf->state.gfx.stats.active = true;
    }
 
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
@@ -1168,8 +1178,12 @@ panvk_cmd_invalidate_state(struct panvk_cmd_buffer *cmdbuf)
     * We need to reset everything EXCEPT the render pass state.
     */
    struct panvk_rendering_state render_save = cmdbuf->state.gfx.render;
+   struct panvk_pipeline_stats_state stats_save = cmdbuf->state.gfx.stats;
+   struct panvk_occlusion_query_state oq_save = cmdbuf->state.gfx.occlusion_query;
    memset(&cmdbuf->state.gfx, 0, sizeof(cmdbuf->state.gfx));
    cmdbuf->state.gfx.render = render_save;
+   cmdbuf->state.gfx.stats = stats_save;
+   cmdbuf->state.gfx.occlusion_query = oq_save;
 
    vk_dynamic_graphics_state_dirty_all(&cmdbuf->vk.dynamic_graphics_state);
    gfx_state_set_all_dirty(cmdbuf);
@@ -1209,6 +1223,30 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
          MAX2(primary->state.tls.info.tls.size,
               secondary->state.tls.info.tls.size);
       panvk_per_arch(cmd_prepare_exec_cmd_for_draws)(primary, secondary);
+
+      if (secondary->state.gfx.occlusion_query.inherited) {
+         if (primary->state.gfx.occlusion_query.mode !=
+             MALI_OCCLUSION_MODE_DISABLED) {
+            VkResult result = panvk_per_arch(cmd_prepare_oq)(primary);
+            if (result != VK_SUCCESS) {
+               vk_command_buffer_set_error(&primary->vk, result);
+               break;
+            }
+         } else if (!primary->state.gfx.occlusion_query.inherited) {
+            struct cs_builder *vt_b =
+               panvk_get_cs_builder(primary, PANVK_SUBQUEUE_VERTEX_TILER);
+            cs_add_imm64(vt_b, cs_sr_reg64(vt_b, IDVS, OQ),
+                         cs_subqueue_ctx_reg(vt_b),
+                         offsetof(struct panvk_cs_subqueue_context, dummy_oq));
+            primary->state.gfx.render.oq.last = 0;
+         }
+      }
+
+      if (primary->state.gfx.stats.active) {
+         for (uint32_t s = 0; s < PANVK_PIPELINE_STAT_COUNT; s++)
+            primary->state.gfx.stats.counts[s] +=
+               secondary->state.gfx.stats.counts[s];
+      }
 
       /* Write the conditional rendering flag into the subqueue context
        * for inherited secondaries. The secondary's draws load from this
@@ -1288,7 +1326,8 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
       /* Inherit the occlusion query state so that if the secondary contains
        * begin/end, but the renderpass ends in the primary, the primary can
        * correctly detect that an oq has ended in EndRendering. */
-      primary->state.gfx.render.oq = secondary->state.gfx.render.oq;
+      if (!secondary->state.gfx.occlusion_query.inherited)
+         primary->state.gfx.render.oq = secondary->state.gfx.render.oq;
 
       /* If the render context we passed to the secondary command buffer got
        * invalidated, reset the FB/tiler descs and treat things as if we

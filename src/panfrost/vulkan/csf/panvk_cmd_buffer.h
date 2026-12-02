@@ -203,6 +203,8 @@ struct panvk_cs_subqueue_context {
     * secondaries at each draw/dispatch.
     */
    uint32_t cond_render_flag;
+   /* 64-bit dummy sink for inherited occlusion queries when no query is active. */
+   uint64_t dummy_oq;
 } __attribute__((aligned(64)));
 
 struct panvk_cache_flush_info {
@@ -865,6 +867,8 @@ void panvk_per_arch(add_cs_deps)(
 
 VkResult panvk_per_arch(cmd_prepare_exec_cmd_for_draws)(
    struct panvk_cmd_buffer *primary, struct panvk_cmd_buffer *secondary);
+
+VkResult panvk_per_arch(cmd_prepare_oq)(struct panvk_cmd_buffer *cmdbuf);
 
 void panvk_per_arch(cmd_inherit_render_state)(
    struct panvk_cmd_buffer *cmdbuf, const VkCommandBufferBeginInfo *pBeginInfo);
