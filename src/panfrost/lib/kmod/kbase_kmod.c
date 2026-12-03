@@ -1433,15 +1433,15 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
       if (!available && !did_ppoll_stall) {
          int poll_fds[16];
          unsigned nfds = 0;
-         bool has_internal_csf = false;
+         struct kbase_csf_dev *internal_csf_dev = NULL;
 
          for (unsigned i = 0; i < n; i++) {
             struct ks_obj *o = ks_get(handles[i]);
             if (!o || o->state != KS_SUBMITTED)
                continue;
             if (!o->external) {
-               if (o->csf_group)
-                  has_internal_csf = true;
+               if (o->csf_group && !internal_csf_dev)
+                  internal_csf_dev = ks_group_csf_ref_locked(o->csf_group);
                continue;
             }
             if (o->fd >= 0 && nfds < ARRAY_SIZE(poll_fds)) {
@@ -1454,7 +1454,7 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
             }
          }
 
-         if (nfds > 0 && !has_internal_csf) {
+         if (nfds > 0 && !internal_csf_dev) {
             struct pollfd pfds[ARRAY_SIZE(poll_fds)];
             for (unsigned k = 0; k < nfds; k++)
                pfds[k] = (struct pollfd){.fd = poll_fds[k], .events = POLLIN};
@@ -1480,6 +1480,17 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
          }
          for (unsigned k = 0; k < nfds; k++)
             close(poll_fds[k]);
+         if (internal_csf_dev) {
+            if (!did_zero_pump) {
+               did_zero_pump = true;
+               pthread_mutex_unlock(&ks_lock);
+               kbase_csf_pump(internal_csf_dev, false);
+               kbase_csf_dev_unref(internal_csf_dev);
+               pthread_mutex_lock(&ks_lock);
+               continue;
+            }
+            kbase_csf_dev_unref(internal_csf_dev);
+         }
       }
       did_ppoll_stall = false;
 
