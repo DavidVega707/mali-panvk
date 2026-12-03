@@ -96,7 +96,7 @@ panvk_cmd_pool_autotrim_enabled(struct panvk_device *dev)
 {
    static int v = -1;
    if (v < 0)
-      v = debug_get_bool_option("PANVK_CMD_POOL_AUTOTRIM", true);
+      v = debug_get_bool_option("PANVK_CMD_POOL_AUTOTRIM", false);
    const struct panvk_physical_device *pdev =
       to_panvk_physical_device(dev->vk.physical);
    return v && pan_arch(pdev->kmod.dev->props.gpu_id) >= 10;

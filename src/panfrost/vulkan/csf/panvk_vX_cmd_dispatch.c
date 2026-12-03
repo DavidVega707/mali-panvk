@@ -177,15 +177,27 @@ panvk_per_arch(cmd_dispatch_prepare_tls)(
       unsigned wls_total_size = pan_calc_total_wls_size(
          tlsinfo.wls.size, tlsinfo.wls.instances, core_id_range);
 
-      /* TODO: Reuse WLS allocation for all dispatch commands in the command
-       * buffer, similar to what we do for TLS in draw. As WLS size (and
-       * instance count) might differ significantly between dispatch commands,
-       * rather than track a single maximum size, we might want to consider
-       * multiple allocations for different size buckets. */
-      tlsinfo.wls.ptr =
-         panvk_cmd_alloc_dev_mem(cmdbuf, tls, wls_total_size, 4096).gpu;
-      if (!tlsinfo.wls.ptr)
-         return 0;
+      const bool can_reuse =
+         !(cmdbuf->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
+         !cmdbuf->state.tls.wls.busy &&
+         cmdbuf->state.tls.wls.size >= wls_total_size &&
+         cmdbuf->state.tls.wls.ptr != 0;
+
+      if (can_reuse) {
+         tlsinfo.wls.ptr = cmdbuf->state.tls.wls.ptr;
+      } else {
+         tlsinfo.wls.ptr =
+            panvk_cmd_alloc_dev_mem(cmdbuf, tls, wls_total_size, 4096).gpu;
+         if (!tlsinfo.wls.ptr)
+            return 0;
+
+         if (wls_total_size >= cmdbuf->state.tls.wls.size) {
+            cmdbuf->state.tls.wls.ptr = tlsinfo.wls.ptr;
+            cmdbuf->state.tls.wls.size = wls_total_size;
+         }
+      }
+
+      cmdbuf->state.tls.wls.busy = true;
    }
 
    cmdbuf->state.tls.info.tls.size =

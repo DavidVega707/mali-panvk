@@ -350,7 +350,8 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
       cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
       (cmdbuf->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
       cmdbuf->state.contains_timestamp_queries;
-   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+   if ((cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+        cmdbuf->state.contains_timestamp_queries) ||
        unlikely(sim_use_sec_with_ts))
       finish_queries(cmdbuf);
 
@@ -363,7 +364,7 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
       if (!cs_is_valid(b)) {
          vk_command_buffer_set_error(&cmdbuf->vk,
                                      VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      } else {
+      } else if (!cs_is_empty(b)) {
          finish_cs(cmdbuf, i, idle[i]);
       }
    }
@@ -858,6 +859,12 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
       deps.dst[PANVK_SUBQUEUE_FRAGMENT].wait_subqueue_mask == 0 &&
       !cmdbuf->state.cond_render.enabled &&
       !cmdbuf->state.cond_render.inherited;
+
+   if (deps.src[PANVK_SUBQUEUE_COMPUTE].wait_sb_mask == dev->csf.sb.all_iters_mask &&
+       !deps.dst[PANVK_SUBQUEUE_COMPUTE].conditional &&
+       !cmdbuf->state.cond_render.enabled &&
+       !cmdbuf->state.cond_render.inherited)
+      cmdbuf->state.tls.wls.busy = false;
 }
 
 void
@@ -1277,6 +1284,9 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
 
    for (uint32_t i = 0; i < commandBufferCount; i++) {
       VK_FROM_HANDLE(panvk_cmd_buffer, secondary, pCommandBuffers[i]);
+
+      if (secondary->state.contains_timestamp_queries)
+         primary->state.contains_timestamp_queries = true;
 
       if (secondary->state.uses_poly_heap) {
          VkResult result = panvk_per_arch(cmd_init_poly_heap)(primary);

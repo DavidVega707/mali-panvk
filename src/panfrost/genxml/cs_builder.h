@@ -2638,6 +2638,16 @@ cs_function_start(struct cs_builder *b,
    return function;
 }
 
+static inline void
+cs_function_dont_restore(struct cs_function *function, struct cs_index reg)
+{
+   assert(reg.type == CS_INDEX_REGISTER);
+   assert(reg.reg + reg.size <= 256);
+
+   for (unsigned i = 0; i < reg.size; i++)
+      BITSET_CLEAR(function->dirty.regs, reg.reg + i);
+}
+
 #define SAVE_RESTORE_MAX_OPS (256 / 16)
 
 static inline void
