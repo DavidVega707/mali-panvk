@@ -2714,6 +2714,7 @@ kbase_csf_dev_finish(struct kbase_kmod_dev *kdev)
    pthread_mutex_lock(&c->lock);
    c->stop = true;
    const bool started = c->thread_started;
+   c->thread_started = false;
    pthread_cond_broadcast(&c->cond);
    pthread_mutex_unlock(&c->lock);
    if (started)
