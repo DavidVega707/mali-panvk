@@ -111,6 +111,9 @@ int pan_kmod_kbase_sync_merged_fd(const uint32_t *handles, unsigned count);
 /* Records that handles are signaled by submission seq of a CSF group. */
 void pan_kmod_kbase_sync_attach_csf(const uint32_t *handles, unsigned count, const void *group,
                                     uint64_t seq);
+/* Marks handles KS_SUBMITTED and attaches them to (group, seq) under a single lock. */
+void pan_kmod_kbase_sync_submit_csf(const uint32_t *handles, unsigned count, const void *group,
+                                    uint64_t seq);
 /* Detaches any pending sync objects referencing group before group teardown. */
 void pan_kmod_kbase_sync_detach_group(const void *group);
 /* True when every handle is signaled or pending on a submission of group; *seq is the latest of
@@ -186,8 +189,9 @@ struct pan_kmod_kbase_cs_call {
 uint64_t pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *group,
                                    const struct pan_kmod_kbase_cs_call *calls, unsigned nr_calls,
                                    uint32_t signal_queue_mask, uint64_t wait_seq,
-                                   const uint32_t *prior_waits, pan_kmod_kbase_done_cb done,
-                                   void *data);
+                                   const uint32_t *prior_waits,
+                                   const uint32_t *signal_handles, unsigned nr_signals,
+                                   pan_kmod_kbase_done_cb done, void *data);
 
 /* Waits for the submission seq (0: the latest) to complete. False on timeout. */
 bool pan_kmod_kbase_csf_wait(struct pan_kmod_kbase_csf_group *group, uint64_t seq,
