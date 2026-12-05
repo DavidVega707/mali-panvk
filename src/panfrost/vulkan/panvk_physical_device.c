@@ -17,6 +17,7 @@
 
 #if DETECT_OS_ANDROID
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -178,6 +179,33 @@ panvk_android_disk_cache_dir(void)
             dir[0] = '\0';
       }
    }
+
+   if (!dir[0]) {
+      int fd = open("/proc/self/cmdline", O_RDONLY);
+      if (fd >= 0) {
+         char pkg[256] = {0};
+         ssize_t n = read(fd, pkg, sizeof(pkg) - 1);
+         close(fd);
+         if (n > 0) {
+            pkg[n] = '\0';
+            char *colon = strchr(pkg, ':');
+            if (colon)
+               *colon = '\0';
+            if (pkg[0] && !strchr(pkg, '/')) {
+               unsigned long user_id = (unsigned long)(getuid() / 100000);
+               snprintf(dir, sizeof(dir), "/data/user/%lu/%s/cache", user_id, pkg);
+               if (access(dir, W_OK) != 0) {
+                  snprintf(dir, sizeof(dir), "/data/data/%s/cache", pkg);
+                  if (access(dir, W_OK) != 0)
+                     dir[0] = '\0';
+               }
+            }
+         }
+      }
+   }
+
+   if (!dir[0] && access("/data/local/tmp", W_OK) == 0)
+      snprintf(dir, sizeof(dir), "/data/local/tmp");
 
    disk_cache_set_default_dir(dir[0] ? dir : NULL);
 }

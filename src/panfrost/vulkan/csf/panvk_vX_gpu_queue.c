@@ -1634,11 +1634,16 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
          container_of(vk_submit->command_buffers[i], struct panvk_cmd_buffer, vk);
 
    const unsigned max_calls = PANVK_SUBQUEUE_COUNT * (1 + nr_cmdbufs);
-   struct pan_kmod_kbase_cs_call *calls = malloc(max_calls * sizeof(*calls));
+   struct pan_kmod_kbase_cs_call stack_calls[64];
+   struct pan_kmod_kbase_cs_call *calls =
+      max_calls <= ARRAY_SIZE(stack_calls)
+         ? stack_calls
+         : malloc(max_calls * sizeof(*calls));
    struct panvk_kbase_csf_done *d =
       malloc(sizeof(*d) + vk_submit->signal_count * sizeof(uint32_t));
    if (!calls || !d) {
-      free(calls);
+      if (calls != stack_calls)
+         free(calls);
       free(d);
       if (cmdbufs != stack_cmdbufs)
          free(cmdbufs);
@@ -1702,7 +1707,8 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
       pan_kmod_kbase_csf_submit(queue->kbase_group, calls, nr_calls,
                                 submit_mask, wait_seq, prior_waits,
                                 panvk_kbase_csf_done, d);
-   free(calls);
+   if (calls != stack_calls)
+      free(calls);
    if (cmdbufs != stack_cmdbufs)
       free(cmdbufs);
    if (refresh)
