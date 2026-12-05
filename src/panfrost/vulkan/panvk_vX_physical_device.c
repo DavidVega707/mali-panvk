@@ -195,7 +195,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_legacy_dithering = true,
       .EXT_line_rasterization = true,
       .EXT_load_store_op_none = true,
-      .EXT_map_memory_placed = true,
+      .EXT_map_memory_placed = !pan_kmod_dev_is_kbase(device->kmod.dev),
       .EXT_nested_command_buffer = PAN_ARCH >= 10,
       .EXT_memory_budget = true,
       .EXT_memory_priority = PAN_ARCH >= 10,
@@ -213,6 +213,7 @@ panvk_per_arch(get_physical_device_extensions)(
 	  .EXT_present_timing =
          device->kmod.dev->props.gpu_can_query_timestamp,
 #endif
+      .EXT_primitives_generated_query = PAN_ARCH >= 10,
       .EXT_private_data = true,
       .EXT_primitive_topology_list_restart = true,
       .EXT_provoking_vertex = true,
@@ -781,9 +782,9 @@ panvk_per_arch(get_physical_device_features)(
       .nestedCommandBufferSimultaneousUse = PAN_ARCH >= 10,
 
       /* VK_EXT_map_memory_placed */
-      .memoryMapPlaced = true,
+      .memoryMapPlaced = !pan_kmod_dev_is_kbase(device->kmod.dev),
       .memoryMapRangePlaced = false,
-      .memoryUnmapReserve = true,
+      .memoryUnmapReserve = !pan_kmod_dev_is_kbase(device->kmod.dev),
       .memoryPriority = PAN_ARCH >= 10,
       .pageableDeviceLocalMemory = PAN_ARCH >= 10,
 
@@ -810,6 +811,11 @@ panvk_per_arch(get_physical_device_features)(
       .unifiedImageLayouts = true,
       /* Video is not currently supported, so set to false */
       .unifiedImageLayoutsVideo = false,
+
+      /* VK_EXT_primitives_generated_query */
+      .primitivesGeneratedQuery = PAN_ARCH >= 10,
+      .primitivesGeneratedQueryWithRasterizerDiscard = false,
+      .primitivesGeneratedQueryWithNonZeroStreams = false,
 
       /* VK_EXT_zero_initialize_device_memory */
       .zeroInitializeDeviceMemory = true,
@@ -1019,16 +1025,16 @@ panvk_per_arch(get_physical_device_properties)(
       /* Tessellation is emulated (panvk_nir_lower_gs.c); these are the spec minimums. */
       .maxTessellationGenerationLevel = 64,
       .maxTessellationPatchSize = 32,
-      .maxTessellationControlPerVertexInputComponents = 64,
-      .maxTessellationControlPerVertexOutputComponents = 64,
+      .maxTessellationControlPerVertexInputComponents = PAN_ARCH >= 10 ? 128 : 64,
+      .maxTessellationControlPerVertexOutputComponents = PAN_ARCH >= 10 ? 128 : 64,
       .maxTessellationControlPerPatchOutputComponents = 120,
-      .maxTessellationControlTotalOutputComponents = 2048,
-      .maxTessellationEvaluationInputComponents = 64,
-      .maxTessellationEvaluationOutputComponents = 64,
+      .maxTessellationControlTotalOutputComponents = PAN_ARCH >= 10 ? 4096 : 2048,
+      .maxTessellationEvaluationInputComponents = PAN_ARCH >= 10 ? 128 : 64,
+      .maxTessellationEvaluationOutputComponents = PAN_ARCH >= 10 ? 128 : 64,
       /* Matching what the vendor driver reports on the same chip, except invocations: the
        * emulation runs a geometry shader once per input primitive, not N times. */
       /* One emulation invocation per (primitive, gl_InvocationID); 32 is the spec minimum. */
-      .maxGeometryShaderInvocations = 32,
+      .maxGeometryShaderInvocations = PAN_ARCH >= 10 ? 64 : 32,
       .maxGeometryInputComponents = 64,
       .maxGeometryOutputComponents = 128,
       .maxGeometryOutputVertices = 256,
