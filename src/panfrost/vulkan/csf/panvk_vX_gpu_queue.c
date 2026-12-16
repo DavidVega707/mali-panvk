@@ -1662,12 +1662,8 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
       uint32_t handles[vk_submit->signal_count];
       for (uint32_t i = 0; i < vk_submit->signal_count; i++)
          handles[i] = vk_sync_as_drm_syncobj(vk_submit->signals[i].sync)->syncobj;
+      /* The sync file is made only if one is exported (ks_lazy_fence). */
       pan_kmod_kbase_sync_attach_csf(handles, vk_submit->signal_count, queue->kbase_group, seq);
-      const int fd = pan_kmod_kbase_csf_fence_fd(queue->kbase_group, seq);
-      if (fd >= 0) {
-         pan_kmod_kbase_sync_attach_fd(handles, vk_submit->signal_count, fd);
-         close(fd);
-      }
    }
 
    if (PANVK_DEBUG(SYNC) || PANVK_DEBUG(TRACE)) {

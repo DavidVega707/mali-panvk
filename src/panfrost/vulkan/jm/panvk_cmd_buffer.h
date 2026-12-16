@@ -141,14 +141,6 @@ struct panvk_cmd_buffer {
    struct list_head push_sets;
    struct panvk_batch *cur_batch;
 
-   /* kbase: the stacks the batches of this command buffer share, the largest one asked for so
-    * far, one per tiler heap. Two batches run at once only when their tiler heaps differ (a
-    * fragment atom and the next batch's vertex/tiler atom), so they never share a stack. */
-   struct {
-      uint64_t ptr;
-      unsigned size;
-   } tls_stack[2];
-
    /* kbase: a barrier or event wait whose second scope reaches the vertex/tiler jobs was
     * recorded and no batch has taken it yet (PANVK_BATCH_WAIT_FRAG). Reset with the command
     * buffer; when still set at the end, the first batch after it in the queue takes it. */
