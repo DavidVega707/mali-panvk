@@ -354,24 +354,17 @@ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
    struct panvk_physical_device *phys_dev =
       to_panvk_physical_device(cmdbuf->vk.base.device->physical);
    struct panvk_batch *batch = cmdbuf->cur_batch;
-   uint64_t tiler_desc;
 
-   if (batch->tiler.ctx_descs.gpu) {
-      tiler_desc =
-         batch->tiler.ctx_descs.gpu + (pan_size(TILER_CONTEXT) * layer_idx);
+   if (batch->tiler.ctx_descs.gpu)
       goto out_set_layer_ctx;
-   }
 
    const struct pan_fb_layout *fb = &cmdbuf->state.gfx.render.fb.layout;
    uint32_t layer_count = cmdbuf->state.gfx.render.layer_count;
    batch->tiler.heap_desc = panvk_cmd_alloc_desc(cmdbuf, TILER_HEAP);
-   batch->tiler.ctx_descs =
-      panvk_cmd_alloc_desc_array(cmdbuf, layer_count, TILER_CONTEXT);
+   batch->tiler.ctx_descs = panvk_cmd_alloc_desc_array(
+      cmdbuf, panvk_jm_tiler_ctx_count(layer_count), TILER_CONTEXT);
    if (!batch->tiler.heap_desc.gpu || !batch->tiler.ctx_descs.gpu)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-
-   tiler_desc =
-      batch->tiler.ctx_descs.gpu + (pan_size(TILER_CONTEXT) * layer_idx);
 
    /* kbase: the batches take turns on the two heaps, in recording order within the command
     * buffer and, through the device, from one command buffer to the next. Recording order is
@@ -412,21 +405,22 @@ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
    memcpy(batch->tiler.heap_desc.cpu, &batch->tiler.heap_templ,
           sizeof(batch->tiler.heap_templ));
 
-   struct mali_tiler_context_packed *ctxs = batch->tiler.ctx_descs.cpu;
-
+   STATIC_ASSERT(!(pan_size(TILER_CONTEXT) & (pan_alignment(TILER_CONTEXT) - 1)));
    assert(layer_count > 0);
-   for (uint32_t i = 0; i < layer_count; i++) {
-      STATIC_ASSERT(
-         !(pan_size(TILER_CONTEXT) & (pan_alignment(TILER_CONTEXT) - 1)));
-
-      memcpy(&ctxs[i], &batch->tiler.ctx_templ, sizeof(*ctxs));
-   }
+   panvk_jm_fill_tiler_ctxs(batch, layer_count);
 
 out_set_layer_ctx:
-   if (PAN_ARCH >= 9)
-      batch->tiler.ctx.valhall.desc = tiler_desc;
-   else
-      batch->tiler.ctx.bifrost.desc = tiler_desc;
+#if PAN_ARCH >= 9
+   {
+      const uint32_t ctx_idx = layer_idx / PANVK_JM_LAYERS_PER_TILER_CTX;
+      batch->tiler.ctx.valhall.desc =
+         batch->tiler.ctx_descs.gpu + pan_size(TILER_CONTEXT) * ctx_idx;
+      batch->tiler.ctx.valhall.layer_offset = ctx_idx * PANVK_JM_LAYERS_PER_TILER_CTX;
+   }
+#else
+   batch->tiler.ctx.bifrost.desc =
+      batch->tiler.ctx_descs.gpu + pan_size(TILER_CONTEXT) * layer_idx;
+#endif
 
    return VK_SUCCESS;
 }

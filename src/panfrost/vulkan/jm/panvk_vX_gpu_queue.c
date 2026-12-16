@@ -56,10 +56,7 @@ panvk_queue_prepare_batch(struct panvk_device *dev, struct panvk_cmd_buffer *cmd
          memcpy(batch->tiler.heap_desc.cpu, &batch->tiler.heap_templ,
                 sizeof(batch->tiler.heap_templ));
 
-         struct mali_tiler_context_packed *ctxs = batch->tiler.ctx_descs.cpu;
-
-         for (uint32_t i = 0; i < batch->fb.layer_count; i++)
-            memcpy(&ctxs[i], &batch->tiler.ctx_templ, sizeof(*ctxs));
+         panvk_jm_fill_tiler_ctxs(batch, batch->fb.layer_count);
       }
 
       /* We don't keep track of BO <-> job relationship, so let's just flush the

@@ -217,6 +217,36 @@ panvk_cmd_get_desc_state(struct panvk_cmd_buffer *cmdbuf,
    }
 }
 
+/* Valhall tiler contexts cover up to 8 layers each: context i takes layers 8i..8i+7, and its
+ * layer offset (-8i) turns a primitive's layer into an index inside the context. A context
+ * per layer, all with the default single layer and offset 0, left every layer above 0 out of
+ * range (all of geometry.layered failed on the G68). Bifrost keeps one context per layer. */
+#define PANVK_JM_LAYERS_PER_TILER_CTX 8
+
+static inline uint32_t
+panvk_jm_tiler_ctx_count(uint32_t layer_count)
+{
+   return PAN_ARCH >= 9 ? DIV_ROUND_UP(layer_count, PANVK_JM_LAYERS_PER_TILER_CTX)
+                        : layer_count;
+}
+
+static inline void
+panvk_jm_fill_tiler_ctxs(struct panvk_batch *batch, uint32_t layer_count)
+{
+   struct mali_tiler_context_packed *ctxs = batch->tiler.ctx_descs.cpu;
+
+   for (uint32_t i = 0; i < panvk_jm_tiler_ctx_count(layer_count); i++) {
+      memcpy(&ctxs[i], &batch->tiler.ctx_templ, sizeof(*ctxs));
+#if PAN_ARCH >= 9
+      /* Word 4 holds only the layer count (minus one) and the 9-bit signed layer offset; the
+       * template leaves it 0 (one layer, offset 0). */
+      const uint32_t first = i * PANVK_JM_LAYERS_PER_TILER_CTX;
+      const uint32_t count = MIN2(layer_count - first, PANVK_JM_LAYERS_PER_TILER_CTX);
+      ctxs[i].opaque[4] = (count - 1) | ((-(int32_t)first & BITFIELD_MASK(9)) << 8);
+#endif
+   }
+}
+
 extern const struct vk_command_buffer_ops panvk_per_arch(cmd_buffer_ops);
 
 struct panvk_batch *
