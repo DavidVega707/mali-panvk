@@ -228,7 +228,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_separate_stencil_usage = true,
       .EXT_shader_atomic_float = true,
       .EXT_shader_atomic_float2 = true,
-      .EXT_shader_object = PAN_ARCH >= 9,
+      .EXT_shader_object = PAN_ARCH >= 9 && debug_get_bool_option("PANVK_SHADER_OBJECT", true),
       .EXT_shader_demote_to_helper_invocation = true,
       .EXT_shader_image_atomic_int64 = PAN_ARCH >= 9,
       .EXT_shader_module_identifier = true,
@@ -399,7 +399,7 @@ panvk_per_arch(get_physical_device_features)(
       /* Per fragment, see panvk_nir_lower_clip_cull_fs. */
       .shaderClipDistance = true,
       .shaderCullDistance = true,
-      .shaderFloat64 = PAN_ARCH >= 9,
+      .shaderFloat64 = PAN_ARCH >= 9 && debug_get_bool_option("PANVK_SHADER_FLOAT64", true),
       .shaderInt64 = true,
       .shaderInt16 = true,
       .shaderResourceResidency = false,
@@ -733,7 +733,7 @@ panvk_per_arch(get_physical_device_features)(
       .shaderModuleIdentifier = true,
 
       /* VK_EXT_shader_replicated_composites */
-      .shaderObject = PAN_ARCH >= 9,
+      .shaderObject = PAN_ARCH >= 9 && debug_get_bool_option("PANVK_SHADER_OBJECT", true),
       .shaderReplicatedComposites = true,
 
       /* VK_EXT_shader_uniform_buffer_unsized_array */

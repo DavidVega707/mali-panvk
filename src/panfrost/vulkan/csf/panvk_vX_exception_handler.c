@@ -264,6 +264,7 @@ generate_tiler_oom_handler(struct panvk_device *dev,
 
          copy_fbd(&b, has_zs_ext, rt_count, current_fbd_ptr_reg, ir_descs_ptr,
                   scratch_fbd_ptr_reg);
+         cs_flush_stores(&b);
 
 #if PAN_ARCH >= 14
          /* Emit the scratch fbd layer state. */
@@ -331,6 +332,7 @@ generate_tiler_oom_handler(struct panvk_device *dev,
              */
             copy_fbd(&b, has_zs_ext, rt_count, current_fbd_ptr_reg,
                      ir_descs_ptr, final_fbd_ptr);
+            cs_flush_stores(&b);
 
             cs_add_imm64(&b, final_fbd_ptr, final_fbd_ptr, fbd_size);
             cs_add_imm64(&b, current_fbd_ptr_reg, current_fbd_ptr_reg,
@@ -349,7 +351,8 @@ generate_tiler_oom_handler(struct panvk_device *dev,
       cs_wait_slot(&b, SB_ID(LS));
 
       /* We need to flush the texture caches so future preloads see the new
-       * content. */
+       * content. copy_fbd() above overwrites scratch r0 (flush_id), so restore 0. */
+      cs_move32_to(&b, flush_id, 0);
       cs_flush_caches(&b, MALI_CS_FLUSH_MODE_NONE, MALI_CS_FLUSH_MODE_NONE,
                       MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, flush_id,
                       cs_defer(SB_IMM_MASK, SB_ID(IMM_FLUSH)));

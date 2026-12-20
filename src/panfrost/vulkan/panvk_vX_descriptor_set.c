@@ -63,7 +63,7 @@ write_desc_data(struct panvk_descriptor_set *set, uint32_t binding,
    uint32_t index = panvk_get_desc_index(binding_layout, elem, subdesc);
 
    assert(index < set->layout->desc_count);
-   assert(index + DIV_ROUND_UP(desc_size, PANVK_DESCRIPTOR_SIZE) <=
+   assert(index + DIV_ROUND_UP(desc_offset + desc_size, PANVK_DESCRIPTOR_SIZE) <=
           set->layout->desc_count);
 
    uint32_t offset_B = desc_offset + index * PANVK_DESCRIPTOR_SIZE;
@@ -561,7 +561,7 @@ panvk_init_iub(struct panvk_descriptor_set *set, uint32_t binding,
 
    pan_pack(&padded_desc.ubo, UNIFORM_BUFFER, cfg) {
       cfg.pointer = iub_data_dev;
-      cfg.entries = iub_size_dev;
+      cfg.entries = DIV_ROUND_UP(iub_size_dev, 16);
    }
    write_desc(set, binding, 0, &padded_desc, NO_SUBDESC);
 #else
@@ -822,8 +822,35 @@ panvk_descriptor_set_copy(const VkCopyDescriptorSet *copy)
    assert(dst_binding_layout->type == src_binding_layout->type || src_mutable || dst_mutable);
 
    switch (src_binding_layout->type) {
-   case VK_DESCRIPTOR_TYPE_SAMPLER:
    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+      for (uint32_t i = 0; i < copy->descriptorCount; i++) {
+         uint32_t tex_count = MIN2(src_binding_layout->textures_per_desc,
+                                   dst_binding_layout->textures_per_desc);
+         for (uint8_t plane = 0; plane < tex_count; plane++) {
+            const void *src = get_desc_slot_ptr(src_set, copy->srcBinding,
+                                                copy->srcArrayElement + i,
+                                                TEX_SUBDESC(plane));
+            write_desc_data(dst_set, copy->dstBinding,
+                            copy->dstArrayElement + i, TEX_SUBDESC(plane), 0,
+                            src, PANVK_DESCRIPTOR_SIZE);
+         }
+         if (!dst_binding_layout->immutable_samplers) {
+            uint32_t smp_count = MIN2(src_binding_layout->samplers_per_desc,
+                                      dst_binding_layout->samplers_per_desc);
+            for (uint8_t plane = 0; plane < smp_count; plane++) {
+               const void *src = get_desc_slot_ptr(src_set, copy->srcBinding,
+                                                   copy->srcArrayElement + i,
+                                                   SAMPLER_SUBDESC(plane));
+               write_desc_data(dst_set, copy->dstBinding,
+                               copy->dstArrayElement + i,
+                               SAMPLER_SUBDESC(plane), 0, src,
+                               PANVK_DESCRIPTOR_SIZE);
+            }
+         }
+      }
+      break;
+
+   case VK_DESCRIPTOR_TYPE_SAMPLER:
    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
