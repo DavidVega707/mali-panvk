@@ -1723,6 +1723,23 @@ uvec4 astc_from_bc1(uvec4 blk, int off, bool rgba)
    const ivec3 e0 = astc_565(c0), e1 = astc_565(c1);
    AstcBlk b = astc_blk_init();
    const bool uses3 = (idx & (idx >> 1) & 0x55555555u) != 0u;
+   /* Which of the indices 0, 1, 2 the block uses: bits 0-2. */
+   const uint lo1 = idx & 0x55555555u, hi1 = (idx >> 1) & 0x55555555u;
+   const uint used = ((~lo1 & ~hi1 & 0x55555555u) != 0u ? 1u : 0u) |
+                     ((lo1 & ~hi1) != 0u ? 2u : 0u) | ((hi1 & ~lo1) != 0u ? 4u : 0u);
+
+   if (c0 <= c1 && uses3 && (used & (used - 1u)) == 0u) {
+      /* Black (transparent in the RGBA format) and at most one colour: both on one line, so the
+       * block is exact with black as an endpoint. */
+      const ivec3 p = used == 1u ? e0 : used == 2u ? e1 : used == 4u ? (e0 + e1 + 1) / 2 : ivec3(0);
+      b.mode = 0x042;
+      b.cem = rgba ? 12 : 8;
+      b.e1 = ivec4(p, 255);
+      /* Weight 0 for index 3, 3 for the others. */
+      const uint is3 = lo1 & hi1;
+      b.w = uvec2(~(is3 * 3u), 0u);
+      return astc_pack(b);
+   }
 
    if (c0 > c1) {
       b.mode = 0x042;
@@ -1742,9 +1759,12 @@ uvec4 astc_from_bc1(uvec4 blk, int off, bool rgba)
       b.cem = 12;
       b.ep_range = 128;
       b.w_levels = 3;
+      /* The transparent texels take the darker endpoint: they are black in the source, and an
+       * app that ignores alpha sees their colour. */
+      const uint mapc = 0x0120u | ((e0.r + e0.g + e0.b) <= (e1.r + e1.g + e1.b) ? 0u : 0x2000u);
       for (int t = 0; t < 16; t++) {
          const uint i = (idx >> uint(2 * t)) & 3u;
-         astc_w_set(b, t * 2, int((0x0120u >> (4u * i)) & 15u));
+         astc_w_set(b, t * 2, int((mapc >> (4u * i)) & 15u));
          astc_w_set(b, t * 2 + 1, i == 3u ? 0 : 2);
       }
       b.e0.a = 0;   /* alpha 0 */
@@ -1863,6 +1883,19 @@ uvec4 astc_from_bc23(uvec4 blk, bool bc3)
       amax = max(amax, a);
       const ivec3 rgb = cpal[ci];
       bc_px[t >> 2][t & 3] = uint(rgb.r) | (uint(rgb.g) << 8) | (uint(rgb.b) << 16) | (uint(a) << 24);
+   }
+   if (amin == amax) {
+      /* One alpha value: no second plane, so 8-bit endpoints and the colours exact. */
+      b.mode = 0x042;
+      b.dual = 0;
+      b.ep_range = 256;
+      b.w = uvec2(0u);
+      for (int t = 0; t < 16; t++)
+         astc_w_set(b, t, int((0x2130u >> (4u * ((idx >> uint(2 * t)) & 3u))) & 15u));
+      b.e0 = ivec4(e0, amin);
+      b.e1 = ivec4(e1, amin);
+      astc_order(b);
+      return astc_pack(b);
    }
    for (int c = 0; c < 3; c++) {
       b.e0[c] = astc_ep_near(48, e0[c]);

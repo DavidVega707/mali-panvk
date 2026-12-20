@@ -37,7 +37,8 @@ panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool)
 }
 
 static struct panvk_priv_bo *
-panvk_bo_pool_take(struct panvk_bo_pool *bo_pool, size_t size)
+panvk_bo_pool_take(struct panvk_bo_pool *bo_pool, size_t size,
+                   bool limit_oversize)
 {
    struct panvk_priv_bo *best = NULL;
 
@@ -47,7 +48,8 @@ panvk_bo_pool_take(struct panvk_bo_pool *bo_pool, size_t size)
    list_for_each_entry(struct panvk_priv_bo, bo, &bo_pool->free_bos, node) {
       const size_t bo_size = pan_kmod_bo_size(bo->bo);
 
-      if (bo_size < size || (best && bo_size >= pan_kmod_bo_size(best->bo)))
+      if (bo_size < size || (limit_oversize && bo_size / 4 > size) ||
+          (best && bo_size >= pan_kmod_bo_size(best->bo)))
          continue;
 
       best = bo;
@@ -57,8 +59,7 @@ panvk_bo_pool_take(struct panvk_bo_pool *bo_pool, size_t size)
 
    if (best) {
       list_del(&best->node);
-      if (bo_pool->shared)
-         bo_pool->size -= pan_kmod_bo_size(best->bo);
+      bo_pool->size -= pan_kmod_bo_size(best->bo);
    }
 
    if (bo_pool->shared)
@@ -71,8 +72,18 @@ static void
 panvk_bo_pool_give(struct panvk_bo_pool *bo_pool, struct list_head *bos)
 {
    if (!bo_pool->shared) {
-      list_splicetail(bos, &bo_pool->free_bos);
-      list_inithead(bos);
+      list_for_each_entry_safe(struct panvk_priv_bo, bo, bos, node) {
+         const uint64_t bo_size = pan_kmod_bo_size(bo->bo);
+
+         list_del(&bo->node);
+         if (bo_size <= PANVK_BO_POOL_MAX_BO_SIZE &&
+             bo_pool->size + bo_size <= PANVK_BO_POOL_MAX_RETAINED) {
+            list_addtail(&bo->node, &bo_pool->free_bos);
+            bo_pool->size += bo_size;
+         } else {
+            panvk_priv_bo_unref(bo);
+         }
+      }
       return;
    }
 
@@ -122,11 +133,11 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
 
    /* If there's a free BO in our BO pool, let's pick it. */
    if (pool->bo_pool && bo_sz == pool->base.slab_size)
-      bo = panvk_bo_pool_take(pool->bo_pool, bo_sz);
+      bo = panvk_bo_pool_take(pool->bo_pool, bo_sz, false);
 
    if (bo == NULL) {
       if (pool->big_bo_pool)
-         bo = panvk_bo_pool_take(pool->big_bo_pool, bo_sz);
+         bo = panvk_bo_pool_take(pool->big_bo_pool, bo_sz, true);
 
       if (bo == NULL) {
          /* We don't know what the BO will be used for, so let's flag it

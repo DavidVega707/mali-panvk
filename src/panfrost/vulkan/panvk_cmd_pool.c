@@ -151,6 +151,7 @@ panvk_bo_pool_trim_to(struct panvk_bo_pool *bo_pool, unsigned have,
       struct panvk_priv_bo *bo =
          list_last_entry(&bo_pool->free_bos, struct panvk_priv_bo, node);
       list_del(&bo->node);
+      bo_pool->size -= pan_kmod_bo_size(bo->bo);
       panvk_priv_bo_unref(bo);
       have--;
    }

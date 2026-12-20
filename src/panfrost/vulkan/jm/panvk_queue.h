@@ -22,6 +22,8 @@ struct panvk_gpu_queue {
    /* kbase: the next vertex/tiler atom has to wait for every fragment atom before it
     * (PANVK_BATCH_WAIT_FRAG and HOLD_FRAG, from earlier batches and submissions). */
    bool kbase_frag_wait;
+   /* kbase: a submission was refused or did not complete; the queue reports DEVICE_LOST. */
+   int kbase_failed;
 };
 
 VK_DEFINE_HANDLE_CASTS(panvk_gpu_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
