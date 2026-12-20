@@ -171,21 +171,31 @@ finish_cs(struct panvk_cmd_buffer *cmdbuf, uint32_t subqueue, bool idle)
     * those cache lines might get evicted asynchronously and their content
     * pushed back to main memory after the CPU has written new stuff there.
     * An idle subqueue wrote none of that memory (see EndCommandBuffer). */
-   if (!idle) {
+   const bool flush_pending_ro =
+      (cmdbuf->state.pending_ro_inval_mask & BITFIELD_BIT(subqueue)) != 0;
+   cmdbuf->state.pending_ro_inval_mask &= ~BITFIELD_BIT(subqueue);
+
+   if (!idle || flush_pending_ro) {
       struct cs_index flush_id = cs_scratch_reg32(b, 0);
+      enum mali_cs_flush_mode l2_mode =
+         !idle ? MALI_CS_FLUSH_MODE_CLEAN : MALI_CS_FLUSH_MODE_NONE;
+      enum mali_cs_flush_mode lsc_mode =
+         !idle ? MALI_CS_FLUSH_MODE_CLEAN : MALI_CS_FLUSH_MODE_NONE;
+      enum mali_cs_other_flush_mode other_mode =
+         flush_pending_ro ? MALI_CS_OTHER_FLUSH_MODE_INVALIDATE
+                          : MALI_CS_OTHER_FLUSH_MODE_NONE;
 
       panvk_per_arch(panvk_instr_begin_work)(subqueue, cmdbuf,
                                              PANVK_INSTR_WORK_TYPE_FLUSH_CACHE);
       cs_move32_to(b, flush_id, 0);
-      cs_flush_caches(b, MALI_CS_FLUSH_MODE_CLEAN, MALI_CS_FLUSH_MODE_CLEAN,
-                      MALI_CS_OTHER_FLUSH_MODE_NONE, flush_id,
+      cs_flush_caches(b, l2_mode, lsc_mode, other_mode, flush_id,
                       cs_defer(SB_IMM_MASK, SB_ID(IMM_FLUSH)));
       cs_wait_slot(b, SB_ID(IMM_FLUSH));
       struct panvk_instr_end_args instr_info_flush = {
          .flush_cache = {
-            .l2 = MALI_CS_FLUSH_MODE_CLEAN,
-            .lsc = MALI_CS_FLUSH_MODE_CLEAN,
-            .other = MALI_CS_OTHER_FLUSH_MODE_NONE,
+            .l2 = l2_mode,
+            .lsc = lsc_mode,
+            .other = other_mode,
          }};
       panvk_per_arch(panvk_instr_end_work)(
          subqueue, cmdbuf, PANVK_INSTR_WORK_TYPE_FLUSH_CACHE,
@@ -364,7 +374,8 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
       if (!cs_is_valid(b)) {
          vk_command_buffer_set_error(&cmdbuf->vk,
                                      VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      } else if (!cs_is_empty(b)) {
+      } else if (!cs_is_empty(b) ||
+                 (cmdbuf->state.pending_ro_inval_mask & BITFIELD_BIT(i))) {
          finish_cs(cmdbuf, i, idle[i]);
       }
    }
@@ -717,6 +728,38 @@ emit_barrier_insert_waits(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
    }
 }
 
+void
+panvk_per_arch(flush_pending_ro_inval_slow)(struct panvk_cmd_buffer *cmdbuf,
+                                            uint32_t subqueue_mask)
+{
+   uint32_t flush_mask = cmdbuf->state.pending_ro_inval_mask & subqueue_mask;
+   if (!flush_mask)
+      return;
+
+   u_foreach_bit(i, flush_mask) {
+      struct cs_builder *b = panvk_get_cs_builder(cmdbuf, i);
+      struct cs_index flush_id = cs_scratch_reg32(b, 0);
+
+      panvk_per_arch(panvk_instr_begin_work)(
+         i, cmdbuf, PANVK_INSTR_WORK_TYPE_FLUSH_CACHE);
+      cs_move32_to(b, flush_id, 0);
+      cs_flush_caches(b, MALI_CS_FLUSH_MODE_NONE, MALI_CS_FLUSH_MODE_NONE,
+                      MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, flush_id,
+                      cs_defer(SB_IMM_MASK, SB_ID(IMM_FLUSH)));
+      cs_wait_slot(b, SB_ID(IMM_FLUSH));
+      struct panvk_instr_end_args instr_info_flush = {
+         .flush_cache = {
+            .l2 = MALI_CS_FLUSH_MODE_NONE,
+            .lsc = MALI_CS_FLUSH_MODE_NONE,
+            .other = MALI_CS_OTHER_FLUSH_MODE_INVALIDATE,
+         }};
+      panvk_per_arch(panvk_instr_end_work)(
+         i, cmdbuf, PANVK_INSTR_WORK_TYPE_FLUSH_CACHE, &instr_info_flush);
+   }
+
+   cmdbuf->state.pending_ro_inval_mask &= ~flush_mask;
+}
+
 static void
 emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
 {
@@ -790,6 +833,21 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
          cs_wait_slots(b, deps.src[i].wait_sb_mask);
 
       struct panvk_cache_flush_info cache_flush = deps.src[i].cache_flush;
+      if (panvk_lazy_inval_enabled()) {
+         if (cache_flush.l2 == MALI_CS_FLUSH_MODE_NONE &&
+             cache_flush.lsc == MALI_CS_FLUSH_MODE_NONE &&
+             cache_flush.others == MALI_CS_OTHER_FLUSH_MODE_INVALIDATE &&
+             !(wait_subqueue_mask & BITFIELD_BIT(i))) {
+            cmdbuf->state.pending_ro_inval_mask |= BITFIELD_BIT(i);
+            cache_flush.others = MALI_CS_OTHER_FLUSH_MODE_NONE;
+         } else if ((cmdbuf->state.pending_ro_inval_mask & BITFIELD_BIT(i)) &&
+                    (!panvk_cache_flush_is_nop(&cache_flush) ||
+                     (wait_subqueue_mask & BITFIELD_BIT(i)))) {
+            cache_flush.others |= MALI_CS_OTHER_FLUSH_MODE_INVALIDATE;
+            cmdbuf->state.pending_ro_inval_mask &= ~BITFIELD_BIT(i);
+         }
+      }
+
       if (!panvk_cache_flush_is_nop(&cache_flush)) {
          struct cs_index flush_id = cs_scratch_reg32(b, 0);
 
@@ -856,6 +914,7 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
       !deps.needs_fb_barrier &&
       deps.src[PANVK_SUBQUEUE_FRAGMENT].wait_sb_mask == dev->csf.sb.all_iters_mask &&
       deps.src[PANVK_SUBQUEUE_FRAGMENT].cache_flush.others == MALI_CS_OTHER_FLUSH_MODE_INVALIDATE &&
+      !(cmdbuf->state.pending_ro_inval_mask & BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT)) &&
       deps.dst[PANVK_SUBQUEUE_FRAGMENT].wait_subqueue_mask == 0 &&
       !cmdbuf->state.cond_render.enabled &&
       !cmdbuf->state.cond_render.inherited;
@@ -1263,6 +1322,8 @@ panvk_cmd_invalidate_state(struct panvk_cmd_buffer *cmdbuf)
 
    vk_dynamic_graphics_state_dirty_all(&cmdbuf->vk.dynamic_graphics_state);
    gfx_state_set_all_dirty(cmdbuf);
+   memset(&cmdbuf->state.compute, 0, sizeof(cmdbuf->state.compute));
+   compute_state_set_all_dirty(cmdbuf);
    cmdbuf->state.frag_ro_l1_clean = false;
 }
 
@@ -1277,6 +1338,7 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
       return;
 
    panvk_per_arch(flush_tess_coalesce)(primary);
+   panvk_cmd_flush_ro_inval(primary, BITFIELD_MASK(PANVK_SUBQUEUE_COUNT));
 
    /* Write out any pending seqno changes to registers before calling
     * secondary command buffers. */

@@ -134,6 +134,8 @@ panvk_per_arch(CmdSetEvent2)(VkCommandBuffer commandBuffer, VkEvent _event,
       }
    }
 
+   panvk_cmd_flush_ro_inval(cmdbuf, BITFIELD_MASK(PANVK_SUBQUEUE_COUNT));
+
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
       struct cs_builder *b = panvk_get_cs_builder(cmdbuf, i);
       uint32_t sb_mask = deps.src[i].wait_sb_mask;
@@ -176,6 +178,7 @@ cmd_wait_event(struct panvk_cmd_buffer *cmdbuf, struct panvk_event *event,
    struct panvk_cs_deps deps = {0};
 
    cmdbuf->state.frag_ro_l1_clean = false;
+   panvk_cmd_flush_ro_inval(cmdbuf, BITFIELD_MASK(PANVK_SUBQUEUE_COUNT));
 
    panvk_per_arch(add_cs_deps)(cmdbuf, info, &deps, false);
 

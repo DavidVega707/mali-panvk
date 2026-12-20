@@ -64,6 +64,7 @@ struct panvk_push_set {
 
 struct panvk_descriptor_state {
    const struct panvk_descriptor_set *sets[MAX_SETS];
+   uint32_t bound_gen[MAX_SETS];
    struct panvk_descriptor_set *push_sets[MAX_SETS];
    BITSET_DECLARE(dirty_push_sets, MAX_SETS);
 

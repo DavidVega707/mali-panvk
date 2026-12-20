@@ -449,6 +449,7 @@ panvk_per_arch(CmdDispatchBase)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    panvk_per_arch(flush_tess_coalesce)(cmdbuf);
+   panvk_cmd_flush_ro_inval(cmdbuf, BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE));
    const struct panvk_shader_variant *shader =
       panvk_shader_only_variant(cmdbuf->state.compute.shader);
    struct panvk_dispatch_info info = {
@@ -487,6 +488,7 @@ panvk_per_arch(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
    panvk_per_arch(flush_tess_coalesce)(cmdbuf);
+   panvk_cmd_flush_ro_inval(cmdbuf, BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE));
    uint64_t buffer_gpu = panvk_buffer_gpu_ptr(buffer, offset);
    struct panvk_dispatch_info info = {
       .indirect.buffer_dev_addr = buffer_gpu,

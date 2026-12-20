@@ -354,8 +354,16 @@ get_device_heaps(struct panvk_physical_device *device,
    int host_coherent_not_cached_idx = -1;
    int host_cached_not_coherent_idx = -1;
 
+   float heap_percent = instance->drirc.misc.heap_memory_percent;
+   if (pan_kmod_dev_is_kbase(device->kmod.dev) &&
+       heap_percent == OS_GPU_HEAP_SIZE_HEURISTIC) {
+      int64_t pct = debug_get_num_option("PANVK_KBASE_HEAP_PERCENT", 100);
+      int kbase_pct = (int)CLAMP(pct, 1, 100);
+      heap_percent = kbase_pct / 100.0f;
+   }
+
    const uint64_t heap_size =
-      os_get_gpu_heap_size(instance->drirc.misc.heap_memory_percent,
+      os_get_gpu_heap_size(heap_percent,
                            &instance->drirc.misc.heap_memory_percent);
 
    device->memory.heap_count = 1;
@@ -1194,6 +1202,30 @@ panvk_get_max_buffer_size(const struct panvk_physical_device *device)
    const unsigned arch = pan_arch(device->kmod.dev->props.gpu_id);
    unsigned max_desc_size = u_uintN_max(arch < 11 ? 32 : 48);
    return MIN2(max_desc_size, device->memory.max_supported_va);
+}
+
+bool
+panvk_lazy_inval_enabled(void)
+{
+   static int v = -1;
+   int cached = p_atomic_read_relaxed(&v);
+   if (unlikely(cached < 0)) {
+      cached = debug_get_bool_option("PANVK_LAZY_INVAL", true) ? 1 : 0;
+      p_atomic_set(&v, cached);
+   }
+   return cached != 0;
+}
+
+bool
+panvk_bind_skip_enabled(void)
+{
+   static int v = -1;
+   int cached = p_atomic_read_relaxed(&v);
+   if (unlikely(cached < 0)) {
+      cached = debug_get_bool_option("PANVK_BIND_SKIP", true) ? 1 : 0;
+      p_atomic_set(&v, cached);
+   }
+   return cached != 0;
 }
 
 static VkFormatFeatureFlags2

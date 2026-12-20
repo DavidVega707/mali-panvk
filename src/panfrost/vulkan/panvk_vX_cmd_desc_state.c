@@ -16,6 +16,7 @@
 #include "panvk_cmd_buffer.h"
 #include "panvk_cmd_desc_state.h"
 #include "panvk_entrypoints.h"
+#include "panvk_physical_device.h"
 
 #include "pan_pool.h"
 
@@ -25,32 +26,48 @@
 #include "vk_command_buffer.h"
 #include "vk_command_pool.h"
 
-static void
+static bool
 cmd_desc_state_bind_sets(struct panvk_descriptor_state *desc_state,
                          const VkBindDescriptorSetsInfoKHR *info)
 {
+   const bool bind_skip = panvk_bind_skip_enabled();
+   bool changed = !bind_skip;
    unsigned dynoffset_idx = 0;
    for (unsigned i = 0; i < info->descriptorSetCount; ++i) {
       unsigned set_idx = i + info->firstSet;
       VK_FROM_HANDLE(panvk_descriptor_set, set, info->pDescriptorSets[i]);
+      const uint32_t new_gen =
+         set ? (uint32_t)p_atomic_read_relaxed(&set->gen) : 0;
 
-      /* Invalidate the push set. */
-      if (desc_state->sets[set_idx] &&
-          desc_state->sets[set_idx] == desc_state->push_sets[set_idx])
-         desc_state->push_sets[set_idx]->descs.dev = 0;
+      if (desc_state->sets[set_idx] != set ||
+          desc_state->bound_gen[set_idx] != new_gen) {
+         /* Invalidate the push set. */
+         if (desc_state->sets[set_idx] &&
+             desc_state->sets[set_idx] == desc_state->push_sets[set_idx])
+            desc_state->push_sets[set_idx]->descs.dev = 0;
 
-      desc_state->sets[set_idx] = set;
+         desc_state->sets[set_idx] = set;
+         desc_state->bound_gen[set_idx] = new_gen;
+         changed = true;
+      }
 
       if (set) {
          for (unsigned b = 0; b < set->layout->dyn_buf_count; b++) {
-            desc_state->dyn_buf_offsets[set_idx][b] =
-               info->pDynamicOffsets[dynoffset_idx++];
+            uint32_t off = info->pDynamicOffsets[dynoffset_idx++];
+            if (desc_state->dyn_buf_offsets[set_idx][b] != off) {
+               desc_state->dyn_buf_offsets[set_idx][b] = off;
+               changed = true;
+            }
          }
-         desc_state->dyn_ssbos[set_idx] = set->layout->dyn_ssbos;
+         if (desc_state->dyn_ssbos[set_idx] != set->layout->dyn_ssbos) {
+            desc_state->dyn_ssbos[set_idx] = set->layout->dyn_ssbos;
+            changed = true;
+         }
       }
    }
 
    assert(dynoffset_idx == info->dynamicOffsetCount);
+   return changed;
 }
 
 static struct panvk_push_set *
@@ -133,6 +150,7 @@ cmd_get_push_desc_set(struct vk_command_buffer *vk_cmdbuf,
 
    /* Pushing descriptors replaces whatever sets are bound */
    desc_state->sets[set_idx] = set;
+   desc_state->bound_gen[set_idx] = 0;
 
    BITSET_SET(desc_state->dirty_push_sets, set_idx);
    return set;
@@ -416,22 +434,30 @@ panvk_per_arch(CmdBindDescriptorSets2KHR)(
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 
-   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
+   bool gfx_changed = false;
+   bool compute_changed = false;
 
    /* TODO: Invalidate only if the shader tables are disturbed */
    if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
-      cmd_desc_state_bind_sets(&cmdbuf->state.gfx.desc_state,
-                               pBindDescriptorSetsInfo);
-
-      gfx_state_set_dirty(cmdbuf, DESC_STATE);
+      gfx_changed = cmd_desc_state_bind_sets(&cmdbuf->state.gfx.desc_state,
+                                             pBindDescriptorSetsInfo);
    }
 
    if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
-      cmd_desc_state_bind_sets(&cmdbuf->state.compute.desc_state,
-                               pBindDescriptorSetsInfo);
-
-      compute_state_set_dirty(cmdbuf, DESC_STATE);
+      compute_changed = cmd_desc_state_bind_sets(&cmdbuf->state.compute.desc_state,
+                                                 pBindDescriptorSetsInfo);
    }
+
+   if (!gfx_changed && !compute_changed)
+      return;
+
+   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
+
+   if (gfx_changed)
+      gfx_state_set_dirty(cmdbuf, DESC_STATE);
+
+   if (compute_changed)
+      compute_state_set_dirty(cmdbuf, DESC_STATE);
 }
 
 #if PAN_ARCH >= 9

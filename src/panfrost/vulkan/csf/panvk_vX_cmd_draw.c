@@ -4837,6 +4837,11 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
       return;
 
    cmdbuf->state.frag_ro_l1_clean = false;
+   panvk_cmd_flush_ro_inval(
+      cmdbuf, BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER) |
+                 ((cmdbuf->state.gfx.gs.shader || cmdbuf->state.gfx.tess.tes)
+                     ? BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE)
+                     : 0));
 
    if (!draw.indirect.buffer_dev_addr)
       panvk_stats_add_draw(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state, &draw);
@@ -5921,6 +5926,7 @@ cs_emit_static_fragment_state(struct cs_builder *b,
 static VkResult
 issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
 {
+   panvk_cmd_flush_ro_inval(cmdbuf, BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT));
    cmdbuf->state.frag_ro_l1_clean = false;
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    const struct cs_tracing_ctx *tracing_ctx =

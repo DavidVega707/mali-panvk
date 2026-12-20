@@ -9,6 +9,7 @@
 #include "panvk_cmd_buffer.h"
 #include "panvk_device_memory.h"
 #include "panvk_entrypoints.h"
+#include "panvk_physical_device.h"
 
 #include "kmod/kbase_kmod.h"
 #include "pan_desc.h"
@@ -1165,7 +1166,8 @@ panvk_per_arch(CmdBindVertexBuffers2)(VkCommandBuffer commandBuffer,
       }
    }
 
-   if (!changed && cmdbuf->state.gfx.vb.count >= firstBinding + bindingCount)
+   if (panvk_bind_skip_enabled() && !changed &&
+       cmdbuf->state.gfx.vb.count >= firstBinding + bindingCount)
       return;
 
    panvk_per_arch(flush_tess_coalesce)(cmdbuf);

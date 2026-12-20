@@ -72,6 +72,7 @@ write_desc_data(struct panvk_descriptor_set *set, uint32_t binding,
 
    set->descs.dirty_min = MIN2(set->descs.dirty_min, offset_B);
    set->descs.dirty_max = MAX2(set->descs.dirty_max, offset_B + desc_size);
+   panvk_descriptor_set_bump_gen(set);
 }
 
 #define write_desc(set, binding, elem, desc, subdesc)                          \
@@ -298,6 +299,7 @@ write_dynamic_buffer_desc(struct panvk_descriptor_set *set,
 
    set->dyn_bufs[dyn_buf_idx].dev_addr = dev_addr;
    set->dyn_bufs[dyn_buf_idx].size = range;
+   panvk_descriptor_set_bump_gen(set);
 }
 
 static void
@@ -640,6 +642,7 @@ panvk_desc_pool_allocate_set(struct panvk_descriptor_pool *pool,
    }
    set->descs.dirty_min = SIZE_MAX;
    set->descs.dirty_max = 0;
+   set->gen = 1;
    desc_set_write_immutable_samplers(set, variable_count);
    BITSET_CLEAR(pool->free_sets, first_free_set - 1);
 
@@ -881,6 +884,7 @@ panvk_descriptor_set_copy(const VkCopyDescriptorSet *copy)
          &dst_set->dyn_bufs[dst_dyn_buf_idx],
          &src_set->dyn_bufs[src_dyn_buf_idx],
          copy->descriptorCount * sizeof(dst_set->dyn_bufs[dst_dyn_buf_idx]));
+      panvk_descriptor_set_bump_gen(dst_set);
       break;
    }
 

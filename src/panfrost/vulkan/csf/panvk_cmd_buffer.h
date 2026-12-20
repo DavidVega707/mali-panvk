@@ -596,6 +596,7 @@ struct panvk_cmd_buffer {
       bool contains_timestamp_queries;
       bool uses_poly_heap;
       bool frag_ro_l1_clean;
+      uint8_t pending_ro_inval_mask;
 
       struct panvk_cond_render_state cond_render;
    } state;
@@ -880,6 +881,17 @@ cs_next_iter_sb(struct panvk_cmd_buffer *cmdbuf,
    cs_iter_sb_update(cmdbuf, subqueue, scratch_regs, _) {
       /* We only want to move to the new scoreboard, so nothing to do here. */
    }
+}
+
+void panvk_per_arch(flush_pending_ro_inval_slow)(struct panvk_cmd_buffer *cmdbuf,
+                                                 uint32_t subqueue_mask);
+
+static inline void
+panvk_cmd_flush_ro_inval(struct panvk_cmd_buffer *cmdbuf,
+                         uint32_t subqueue_mask)
+{
+   if (unlikely(cmdbuf->state.pending_ro_inval_mask & subqueue_mask))
+      panvk_per_arch(flush_pending_ro_inval_slow)(cmdbuf, subqueue_mask);
 }
 
 void panvk_per_arch(add_cs_deps)(

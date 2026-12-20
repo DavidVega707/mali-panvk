@@ -34,6 +34,7 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
    cmdbuf->state.frag_ro_l1_clean = false;
    const enum panvk_subqueue_id subq =
       ctx->on_vt ? PANVK_SUBQUEUE_VERTEX_TILER : PANVK_SUBQUEUE_COMPUTE;
+   panvk_cmd_flush_ro_inval(cmdbuf, BITFIELD_BIT(subq));
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_physical_device *phys_dev =
       to_panvk_physical_device(dev->vk.physical);
