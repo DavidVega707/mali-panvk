@@ -195,7 +195,9 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_legacy_dithering = true,
       .EXT_line_rasterization = true,
       .EXT_load_store_op_none = true,
-      .EXT_map_memory_placed = !pan_kmod_dev_is_kbase(device->kmod.dev),
+      .EXT_map_memory_placed =
+         !pan_kmod_dev_is_kbase(device->kmod.dev) ||
+         (device->kmod.dev->props.supported_bo_flags & PAN_KMOD_BO_FLAG_KBASE_PLACEABLE),
       .EXT_nested_command_buffer = PAN_ARCH >= 10,
       .EXT_memory_budget = true,
       .EXT_memory_priority = PAN_ARCH >= 10,
@@ -782,9 +784,13 @@ panvk_per_arch(get_physical_device_features)(
       .nestedCommandBufferSimultaneousUse = PAN_ARCH >= 10,
 
       /* VK_EXT_map_memory_placed */
-      .memoryMapPlaced = !pan_kmod_dev_is_kbase(device->kmod.dev),
+      .memoryMapPlaced =
+         !pan_kmod_dev_is_kbase(device->kmod.dev) ||
+         (device->kmod.dev->props.supported_bo_flags & PAN_KMOD_BO_FLAG_KBASE_PLACEABLE),
       .memoryMapRangePlaced = false,
-      .memoryUnmapReserve = !pan_kmod_dev_is_kbase(device->kmod.dev),
+      .memoryUnmapReserve =
+         !pan_kmod_dev_is_kbase(device->kmod.dev) ||
+         (device->kmod.dev->props.supported_bo_flags & PAN_KMOD_BO_FLAG_KBASE_PLACEABLE),
       .memoryPriority = PAN_ARCH >= 10,
       .pageableDeviceLocalMemory = PAN_ARCH >= 10,
 
@@ -958,7 +964,7 @@ panvk_per_arch(get_physical_device_properties)(
       .maxImageDimension2D = (1 << 16),
       .maxImageDimension3D = (1 << 16),
       .maxImageDimensionCube = (1 << 16),
-      .maxImageArrayLayers = (1 << 16),
+      .maxImageArrayLayers = PANVK_MAX_ARRAY_LAYERS,
       .maxTexelBufferElements = UINT64_C(1) << (util_logbase2(panvk_get_max_buffer_size(device) / 16)),
       /* Each uniform entry is 16-byte and the number of entries is encoded in a
        * 12-bit field, with the minus(1) modifier, which gives 2^20.

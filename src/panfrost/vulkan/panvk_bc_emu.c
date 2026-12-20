@@ -81,6 +81,7 @@ static const uint32_t bc_emu_unorm8_3d_spv[] = {
 #define PANVK_BC_EMU_META_KEY (VK_META_OBJECT_KEY_DRIVER_OFFSET + 0x4243u)
 
 DEBUG_GET_ONCE_BOOL_OPTION(no_bc_emu, "PANVK_NO_BC_EMU", false)
+DEBUG_GET_ONCE_BOOL_OPTION(bc7_compact, "PANVK_BC7_COMPACT", false)
 
 /* TEXTURE_FEATURES_0 bits, the compressed format ids of the v6/v7 genxml: EAC R11 UNORM 2,
  * EAC RG11 UNORM 4, BC1..BC3 7..9, BC4_UNORM..BC7 10..16, ASTC 2D LDR 22. */
@@ -151,10 +152,14 @@ panvk_bc_emu_carrier(const struct panvk_physical_device *pdev, VkFormat format)
    case VK_FORMAT_BC6H_SFLOAT_BLOCK:
       return VK_FORMAT_R16G16B16A16_SFLOAT;
    case VK_FORMAT_BC7_UNORM_BLOCK:
+      if (!debug_get_option_bc7_compact())
+         return VK_FORMAT_R8G8B8A8_UNORM;
       return all ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
    case VK_FORMAT_BC7_SRGB_BLOCK:
-      /* The decoded BC7 values are the sRGB-encoded ones, re-encoded as they are; the sRGB
+      /* The decoded BC7 values are the sRGB-encoded ones, stored as they are; the sRGB
        * carrier decodes them the same way. */
+      if (!debug_get_option_bc7_compact())
+         return VK_FORMAT_R8G8B8A8_SRGB;
       return all ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_BC3_SRGB_BLOCK;
    default:
       return VK_FORMAT_UNDEFINED;

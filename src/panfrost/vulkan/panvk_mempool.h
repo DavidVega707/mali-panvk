@@ -16,6 +16,9 @@
 #include "util/list.h"
 #include "util/simple_mtx.h"
 
+#define PANVK_BO_POOL_MAX_RETAINED (16ull << 20)
+#define PANVK_BO_POOL_MAX_BO_SIZE  (4ull << 20)
+
 struct panvk_bo_pool {
    struct list_head free_bos;
 
