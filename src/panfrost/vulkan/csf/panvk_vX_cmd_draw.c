@@ -1704,6 +1704,162 @@ invalidate_unselected_crc_rts(struct cs_builder *b,
    }
 }
 
+static bool
+fb_store_rts_alias(const struct pan_fb_store_target *a,
+                   const struct pan_fb_store_target *b)
+{
+   if (!a->store || !b->store || !a->iview || !b->iview)
+      return false;
+
+   const struct pan_image_view *iva = a->iview;
+   const struct pan_image_view *ivb = b->iview;
+   const struct pan_image_plane_ref pa = pan_image_view_get_color_plane(iva);
+   const struct pan_image_plane_ref pb = pan_image_view_get_color_plane(ivb);
+
+   if (!pa.image || !pb.image)
+      return false;
+
+   /* Compare the underlying image, never a coincident allocation address. */
+   return pa.image == pb.image && pa.plane_idx == pb.plane_idx &&
+          iva->format == ivb->format && iva->dim == ivb->dim &&
+          iva->nr_samples == ivb->nr_samples &&
+          iva->first_level == iva->last_level &&
+          ivb->first_level == ivb->last_level &&
+          iva->first_level == ivb->first_level &&
+          iva->first_layer_or_z_slice == iva->last_layer_or_z_slice &&
+          ivb->first_layer_or_z_slice == ivb->last_layer_or_z_slice &&
+          iva->first_layer_or_z_slice == ivb->first_layer_or_z_slice &&
+          !memcmp(iva->swizzle, ivb->swizzle, sizeof(iva->swizzle));
+}
+
+static uint8_t
+fb_find_aliased_store_rts(const struct pan_fb_layout *fb,
+                          const struct pan_fb_store *store)
+{
+   if (!store || fb->rt_count <= 1)
+      return 0;
+
+   uint8_t mask = 0;
+   for (unsigned i = 0; i < fb->rt_count; i++) {
+      for (unsigned j = i + 1; j < fb->rt_count; j++) {
+         if (fb_store_rts_alias(&store->rts[i], &store->rts[j]))
+            mask |= BITFIELD_BIT(i) | BITFIELD_BIT(j);
+      }
+   }
+   return mask;
+}
+
+/* Legacy emulator compatibility. Never change CRC policy after the ring
+ * reservation. Skip any group whose main and spill stores differ. */
+static bool
+vega_rt_eligible(const struct panvk_rendering_state *r, unsigned i)
+{
+   const struct pan_fb_store_target *a = &r->fb.store.rts[i];
+   const struct pan_fb_store_target *b = &r->fb.spill.store.rts[i];
+   const struct pan_fb_load_target *l = &r->fb.load.rts[i];
+   return a->store && b->store && a->iview && a->iview == b->iview &&
+          !a->always && !b->always && !a->crc_header_addr && !b->crc_header_addr &&
+          a->msaa == PAN_FB_MSAA_COPY_ALL && b->msaa == PAN_FB_MSAA_COPY_ALL &&
+          l->iview == a->iview && l->in_bounds_load == PAN_FB_LOAD_IMAGE &&
+          l->border_load == PAN_FB_LOAD_IMAGE && !l->always &&
+          !r->fb.resolve.rts[i].iview &&
+          (a->iview->format == PIPE_FORMAT_R8G8B8A8_SRGB ||
+           a->iview->format == PIPE_FORMAT_R8G8B8A8_UNORM);
+}
+
+static void
+patch_aliased_rt_stores(struct panvk_cmd_buffer *cmdbuf)
+{
+   struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
+   if (!render->rt_alias_mask || !render->fbds.cpu)
+      return;
+
+   const struct pan_fb_layout *fb = &render->fb.layout;
+   const struct pan_fb_store *store = &render->fb.store;
+   const uint8_t written = render->rt_written_mask;
+   uint8_t disable_mask = 0;
+   uint8_t visited = 0;
+   for (unsigned i = 0; i < fb->rt_count; i++) {
+      if (!(render->rt_alias_mask & BITFIELD_BIT(i)) ||
+          (visited & BITFIELD_BIT(i)))
+         continue;
+
+      uint8_t group = BITFIELD_BIT(i);
+      for (unsigned j = i + 1; j < fb->rt_count; j++) {
+         if (fb_store_rts_alias(&store->rts[i], &store->rts[j]))
+            group |= BITFIELD_BIT(j);
+      }
+      visited |= group;
+
+      if (util_bitcount(group) != 2 || util_bitcount(group & written) != 1 ||
+          (group & render->rt_unsafe_mask))
+         continue;
+      if (!vega_rt_eligible(render, i) ||
+          !vega_rt_eligible(render, util_last_bit(group) - 1))
+         continue;
+      disable_mask |= group & ~written;
+   }
+
+   if (to_panvk_physical_device(cmdbuf->vk.base.device->physical)->vega_trace)
+      mesa_logi("VegaVK MRT alias=%x written=%x skip=%x disabled=%x",
+                render->rt_alias_mask, written, render->rt_unsafe_mask, disable_mask);
+   if (!disable_mask)
+      return;
+
+   uint32_t tile_offsets[PAN_MAX_RTS] = {0};
+   uint32_t off = 0;
+   for (unsigned r = 0; r < fb->rt_count; r++) {
+      tile_offsets[r] = off;
+      if (fb->rt_formats[r] != PIPE_FORMAT_NONE) {
+         const struct pan_blendable_format *bf =
+            GENX(pan_blendable_format_from_pipe_format)(fb->rt_formats[r]);
+         off += pan_format_tib_size(fb->rt_formats[r], bf->internal) *
+                fb->tile_size_px * fb->sample_count;
+      }
+   }
+
+   const uint32_t enabled_layer_count = calc_enabled_layer_count(cmdbuf);
+   const uint32_t fbd_sz = calc_fbd_size(cmdbuf);
+   const bool has_zs_crc_ext = render_needs_zs_crc_ext(cmdbuf);
+#if PAN_ARCH >= 14
+   const unsigned fb_sz = ALIGN_POT(sizeof(struct panvk_fb_layer_state), 64);
+   const unsigned fbds_alignment = alignof(struct panvk_fb_layer_state);
+#else
+   const unsigned fb_sz = pan_size(FRAMEBUFFER);
+   const unsigned fbds_alignment = pan_alignment(FRAMEBUFFER);
+#endif
+   const unsigned rts_off =
+      fb_sz + (has_zs_crc_ext ? pan_size(ZS_CRC_EXTENSION) : 0);
+   const uint32_t fbds_stride =
+      ALIGN_POT(enabled_layer_count * fbd_sz, fbds_alignment);
+
+   for (unsigned b_idx = 0; b_idx < 1 + PANVK_IR_PASS_COUNT; b_idx++) {
+      uint8_t *base = (uint8_t *)render->fbds.cpu + fbds_stride * b_idx;
+
+      for (uint32_t layer = 0; layer < enabled_layer_count; layer++) {
+         struct mali_rgb_render_target_packed *rts =
+            (struct mali_rgb_render_target_packed *)(base + fbd_sz * layer +
+                                                     rts_off);
+         u_foreach_bit(r, disable_mask) {
+            if (fb->rt_formats[r] == PIPE_FORMAT_NONE ||
+                pan_format_is_yuv(fb->rt_formats[r]))
+               continue;
+
+            struct mali_rgb_render_target_packed new_rt;
+            pan_pack(&new_rt, RGB_RENDER_TARGET, cfg) {
+               cfg.internal_buffer_offset = tile_offsets[r];
+               cfg.dithering_enable = true;
+               cfg.clean_tile_write_enable = false;
+            }
+            struct mali_render_target_packed def_desc;
+            GENX(pan_emit_default_color_attachment)(fb->rt_formats[r], &def_desc);
+            pan_merge(&new_rt, &def_desc, RGB_RENDER_TARGET);
+            rts[r] = new_rt;
+         }
+      }
+   }
+}
+
 static VkResult
 get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
 {
@@ -1724,13 +1880,26 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
 #else
    const unsigned fbds_alignment = pan_alignment(FRAMEBUFFER);
 #endif
-   cmdbuf->state.gfx.render.fbds =
-      panvk_cmd_alloc_dev_mem(cmdbuf, desc, fbds_sz, fbds_alignment);
-   if (!cmdbuf->state.gfx.render.fbds.gpu)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
+
+   render->rt_alias_mask = 0;
+   if (render->fb.layout.rt_count > 1 && render->fb.layout.sample_count == 1 &&
+       render->layer_count == 1 && !render->view_mask &&
+       !(render->flags & (VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT |
+                          VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) &&
+       !inherits_render_ctx(cmdbuf) &&
+       to_panvk_physical_device(cmdbuf->vk.base.device->physical)->vega_rt_fix)
+      render->rt_alias_mask =
+         fb_find_aliased_store_rts(&render->fb.layout, &render->fb.store);
+
+   const uint32_t fbds_stride = ALIGN_POT(fbds_sz, fbds_alignment);
+   const uint32_t total_fbds_sz =
+      render->rt_alias_mask ? fbds_stride * (1 + PANVK_IR_PASS_COUNT) : fbds_sz;
+   cmdbuf->state.gfx.render.fbds =
+      panvk_cmd_alloc_dev_mem(cmdbuf, desc, total_fbds_sz, fbds_alignment);
+   if (!cmdbuf->state.gfx.render.fbds.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
    /* At this point, we should know sample count and the tile size should have
     * been calculated */
@@ -1850,7 +2019,9 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
 
    for (uint32_t ir_pass = 0; ir_pass < PANVK_IR_PASS_COUNT; ir_pass++) {
       struct pan_ptr ir_fbds =
-         panvk_cmd_alloc_dev_mem(cmdbuf, desc, fbds_sz, fbds_alignment);
+         render->rt_alias_mask
+            ? pan_ptr_offset(fbds, fbds_stride * (1 + ir_pass))
+            : panvk_cmd_alloc_dev_mem(cmdbuf, desc, fbds_sz, fbds_alignment);
 
       if (!ir_fbds.gpu)
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -1994,6 +2165,7 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
                 * application wants yet, leave space to patch it later. */
                if (unset_provoking_vertex) {
                   /* Provoking_vertex flag is bit 14 of word 11 */
+                  cs_flush_loads(b);
                   struct cs_index word = cs_scratch_reg32(b, 11);
                   cs_maybe(
                      b,
@@ -2729,6 +2901,18 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
 {
    struct cs_builder *b =
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
+   /* Track on every draw, even when all DCD words are cached. */
+   struct panvk_rendering_state *r = &cmdbuf->state.gfx.render;
+   if (PAN_ARCH == 12 && fs && r->fb.layout.rt_count > 1) {
+      const struct vk_dynamic_graphics_state *ds = &cmdbuf->vk.dynamic_graphics_state;
+      const uint8_t mask = color_attachment_written_mask(fs, &ds->cal, &ds->cb);
+      r->rt_written_mask |= mask;
+      r->rt_unsafe_mask |= color_attachment_read_mask(fs, &ds->ial, r->bound_attachments);
+      u_foreach_bit(i, mask) {
+         if (ds->cb.attachments[i].write_mask != 0xf || ds->cb.logic_op_enable)
+            r->rt_unsafe_mask |= BITFIELD_BIT(i);
+      }
+   }
    bool dcd2_dirty = fs_user_dirty(cmdbuf) ||
                      dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP) ||
                      dyn_gfx_state_dirty(cmdbuf, COLOR_ATTACHMENT_MAP) ||
@@ -4959,8 +5143,11 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
    update_prims_generated_query(cmdbuf, &draw);
 
    if (draw.indirect.buffer_dev_addr)
+   {
       launch_indirect_draw(cmdbuf, &draw);
-   else
+      gfx_state_set_dirty(cmdbuf, BASE_INSTANCE);
+      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+   } else
       launch_draw(cmdbuf, &draw);
 }
 
@@ -4969,6 +5156,7 @@ panvk_per_arch(cmd_prepare_exec_cmd_for_draws)(
    struct panvk_cmd_buffer *primary,
    struct panvk_cmd_buffer *secondary)
 {
+   primary->state.gfx.render.rt_unsafe_mask = UINT8_MAX;
    if (!(secondary->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT))
       return VK_SUCCESS;
 
@@ -5340,6 +5528,11 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
 
    /* If we're not resuming, the FBD should be NULL. */
    assert(!state->render.fbds.gpu || resuming);
+   if (!resuming) {
+      state->render.rt_unsafe_mask = 0;
+      state->render.rt_written_mask = 0;
+      state->render.rt_alias_mask = 0;
+   }
 
    panvk_per_arch(panvk_instr_begin_work)(PANVK_SUBQUEUE_VERTEX_TILER, cmdbuf,
                                           PANVK_INSTR_WORK_TYPE_RENDER);
@@ -6262,6 +6455,7 @@ flush_render_ctx(struct panvk_cmd_buffer *cmdbuf)
    }
 
    if (cmdbuf->state.gfx.render.fbds.gpu || inherits_render_ctx(cmdbuf)) {
+      patch_aliased_rt_stores(cmdbuf);
       flush_tiling(cmdbuf);
       issue_fragment_jobs(cmdbuf);
 
@@ -6270,6 +6464,8 @@ flush_render_ctx(struct panvk_cmd_buffer *cmdbuf)
 
    memset(&cmdbuf->state.gfx.render.fbds, 0,
           sizeof(cmdbuf->state.gfx.render.fbds));
+   cmdbuf->state.gfx.render.rt_written_mask = 0;
+   cmdbuf->state.gfx.render.rt_alias_mask = 0;
    memset(&cmdbuf->state.gfx.render.oq, 0, sizeof(cmdbuf->state.gfx.render.oq));
    cmdbuf->state.gfx.render.tiler = 0;
 
@@ -6284,6 +6480,7 @@ split_render_ctx(struct panvk_cmd_buffer *cmdbuf)
    if (!render->fbds.gpu && !inherits_render_ctx(cmdbuf))
       return VK_SUCCESS;
 
+   render->rt_unsafe_mask = UINT8_MAX;
    VkResult result = flush_render_ctx(cmdbuf);
    if (result != VK_SUCCESS)
       return result;
@@ -6345,8 +6542,11 @@ panvk_per_arch(CmdEndRendering2KHR)(
             return;
       }
 
+      patch_aliased_rt_stores(cmdbuf);
       memset(&cmdbuf->state.gfx.render.fbds, 0,
              sizeof(cmdbuf->state.gfx.render.fbds));
+      cmdbuf->state.gfx.render.rt_written_mask = 0;
+      cmdbuf->state.gfx.render.rt_alias_mask = 0;
       memset(&cmdbuf->state.gfx.render.oq, 0,
              sizeof(cmdbuf->state.gfx.render.oq));
       cmdbuf->state.gfx.render.tiler = 0;

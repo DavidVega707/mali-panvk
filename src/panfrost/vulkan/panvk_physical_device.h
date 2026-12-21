@@ -52,6 +52,7 @@ struct panvk_physical_device {
       struct pan_kmod_dev *dev;
    } kmod;
 
+   bool vega_rt_fix, vega_trace;
    const struct pan_model *model;
 
    union {

@@ -606,10 +606,17 @@ panvk_physical_device_init(struct panvk_physical_device *device,
    panvk_arch_dispatch(arch, get_physical_device_extensions, device, instance,
                        &supported_extensions);
 
+   device->vega_rt_fix = arch == 12 && pan_kmod_dev_is_kbase(device->kmod.dev) &&
+      debug_get_bool_option("VEGAVK_RT_FIX", true);
+   device->vega_trace = debug_get_bool_option("VEGAVK_TRACE", false);
    struct vk_features supported_features;
    panvk_arch_dispatch(arch, get_physical_device_features, instance,
                        device, &supported_features);
 
+   mesa_logi("VegaVK 1.2.6-rc1 base=eb0b689a arch=%u rt_fix=%u sparse=%u lazy=%u bind_skip=%u placed=%u",
+             arch, device->vega_rt_fix, supported_features.sparseBinding,
+             panvk_lazy_inval_enabled(), panvk_bind_skip_enabled(),
+             supported_features.memoryMapPlaced);
    struct vk_physical_device_dispatch_table dispatch_table;
    vk_physical_device_dispatch_table_from_entrypoints(
       &dispatch_table, &panvk_physical_device_entrypoints, true);
@@ -1210,7 +1217,7 @@ panvk_lazy_inval_enabled(void)
    static int v = -1;
    int cached = p_atomic_read_relaxed(&v);
    if (unlikely(cached < 0)) {
-      cached = debug_get_bool_option("PANVK_LAZY_INVAL", true) ? 1 : 0;
+      cached = debug_get_bool_option("PANVK_LAZY_INVAL", false) ? 1 : 0;
       p_atomic_set(&v, cached);
    }
    return cached != 0;

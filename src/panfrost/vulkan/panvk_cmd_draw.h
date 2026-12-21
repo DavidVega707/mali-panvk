@@ -114,6 +114,12 @@ struct panvk_rendering_state {
    /* True if the last render pass was suspended. */
    bool suspended;
 
+   /* Mask of color attachments written by draws in the current render pass,
+    * and mask of color attachments whose store subresource aliases another RT. */
+   uint8_t rt_written_mask;
+   uint8_t rt_alias_mask;
+   uint8_t rt_unsafe_mask;
+
    /* Blocks that can patch to flip the provoking vertex mode if we need to
     * emit FBDs/TDs before we know which mode the application is using */
    struct cs_maybe *maybe_set_tds_provoking_vertex;
