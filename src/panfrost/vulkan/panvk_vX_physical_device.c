@@ -331,7 +331,9 @@ panvk_per_arch(get_physical_device_features)(
    /* Sparse binding and capture/replay need the VA under our control (VM_BIND); kbase assigns
     * every VA itself. */
    const bool kbase = pan_kmod_dev_is_kbase(device->kmod.dev);
-   bool has_sparse = PAN_ARCH >= 10 && !kbase;
+   const bool has_sparse = PAN_ARCH >= 10 && (!kbase ||
+      (PAN_ARCH == 12 && debug_get_bool_option("VEGAVK_SPARSE", true) &&
+       pan_kmod_kbase_sparse_probe(device->kmod.dev)));
 
    *features = (struct vk_features){
       /* Vulkan 1.0 */
@@ -407,7 +409,7 @@ panvk_per_arch(get_physical_device_features)(
       .sparseBinding = has_sparse,
       .sparseResidencyBuffer = has_sparse,
       .sparseResidencyImage2D = has_sparse,
-      .sparseResidencyImage3D = has_sparse,
+      .sparseResidencyImage3D = has_sparse && !kbase,
       .sparseResidency2Samples = false,
       .sparseResidency4Samples = false,
       .sparseResidency8Samples = false,
@@ -750,14 +752,14 @@ panvk_per_arch(get_physical_device_features)(
       .shaderSharedFloat64AtomicAdd = false,
       .shaderImageFloat32Atomics = true,
       .shaderImageFloat32AtomicAdd = true,
-      .sparseImageFloat32Atomics = has_sparse,
-      .sparseImageFloat32AtomicAdd = has_sparse,
+      .sparseImageFloat32Atomics = has_sparse && !kbase,
+      .sparseImageFloat32AtomicAdd = has_sparse && !kbase,
 
       /* VK_EXT_shader_atomic_float2 */
       .shaderBufferFloat32AtomicMinMax = true,
       .shaderSharedFloat32AtomicMinMax = true,
       .shaderImageFloat32AtomicMinMax = true,
-      .sparseImageFloat32AtomicMinMax = has_sparse,
+      .sparseImageFloat32AtomicMinMax = has_sparse && !kbase,
 
       /* VK_EXT_shader_image_atomic_int64 */
       .shaderImageInt64Atomics = PAN_ARCH >= 9,

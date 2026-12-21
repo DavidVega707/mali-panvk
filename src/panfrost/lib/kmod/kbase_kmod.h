@@ -210,4 +210,11 @@ bool pan_kmod_kbase_csf_wait(struct pan_kmod_kbase_csf_group *group, uint64_t se
 int pan_kmod_kbase_csf_fence_fd(struct pan_kmod_kbase_csf_group *group, uint64_t seq);
 bool pan_kmod_kbase_csf_group_faulted(const struct pan_kmod_kbase_csf_group *group);
 
+uint64_t pan_kmod_kbase_sparse_create(struct pan_kmod_dev *dev, uint64_t size, void **out_handle);
+int pan_kmod_kbase_sparse_bind(struct pan_kmod_dev *dev, void *handle, uint64_t resource_offset,
+                               uint64_t size, struct pan_kmod_bo *mem_bo, uint64_t mem_offset);
+int pan_kmod_kbase_sparse_commit(struct pan_kmod_dev *dev, void *handle);
+bool pan_kmod_kbase_sparse_probe(struct pan_kmod_dev *dev);
+void pan_kmod_kbase_sparse_destroy(struct pan_kmod_dev *dev, void *handle);
+
 #endif /* KBASE_KMOD_H */

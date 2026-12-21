@@ -42,6 +42,7 @@ struct panvk_image {
 
    struct {
       VkDeviceAddress device_address;
+      void *kbase_sparse;
    } sparse;
 
    uint8_t plane_count;

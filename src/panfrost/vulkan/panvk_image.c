@@ -14,6 +14,7 @@
 
 #include "pan_afbc.h"
 #include "pan_props.h"
+#include "kmod/kbase_kmod.h"
 
 #include "panvk_android.h"
 #include "panvk_bc_emu.h"
@@ -655,7 +656,7 @@ panvk_image_get_sparse_size(const struct panvk_image *image)
 {
    struct panvk_device *device = to_panvk_device(image->vk.base.device);
    uint64_t image_size = panvk_image_get_total_size(image);
-   uint64_t page_size = panvk_get_gpu_page_size(device);
+   uint64_t page_size = pan_kmod_dev_is_kbase(device->kmod.dev) ? 65536 : panvk_get_gpu_page_size(device);
    return ALIGN_POT(image_size, page_size);
 }
 
@@ -831,42 +832,56 @@ panvk_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
 
    if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) {
       uint64_t va_range = panvk_image_get_sparse_size(image);
-      /* Sparse images must be aligned to the sparse block size */
-      uint64_t alignment =
-         MAX2(pan_choose_gpu_va_alignment(dev->kmod.vm, va_range),
-              STANDARD_SPARSE_BLOCK_SIZE_B);
-
-      image->sparse.device_address =
-         panvk_as_alloc(dev, PANVK_NO_EXEC_VA_HEAP, va_range, alignment);
-      if (!image->sparse.device_address) {
-         result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         goto err_destroy_image;
-      }
-
-      for (unsigned plane = 0; plane < image->plane_count; plane++) {
-         panvk_image_plane_bind_addr(dev, &image->planes[plane],
-                                     image->sparse.device_address);
-      }
-
-      if ((image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) ||
-          PANVK_DEBUG(FORCE_BLACKHOLE)) {
-         /* Map last so that we don't have a possibility of getting any more
-          * errors, in which case we'd have to unmap.
-          */
-         struct pan_kmod_vm_op map = {
-            .type = PAN_KMOD_VM_OP_TYPE_MAP,
-            .va = {
-               .start = image->sparse.device_address,
-               .size = va_range,
-            },
-            .flags = PAN_KMOD_VM_OP_OP_MAP_SPARSE,
-         };
-
-         int ret = pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE,
-                                    &map, 1);
-         if (ret) {
+      if (pan_kmod_dev_is_kbase(dev->kmod.dev)) {
+         image->sparse.device_address = pan_kmod_kbase_sparse_create(
+            dev->kmod.dev, va_range, &image->sparse.kbase_sparse);
+         if (!image->sparse.device_address) {
             result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-            goto err_free_va;
+            goto err_destroy_image;
+         }
+
+         for (unsigned plane = 0; plane < image->plane_count; plane++) {
+            panvk_image_plane_bind_addr(dev, &image->planes[plane],
+                                        image->sparse.device_address);
+         }
+      } else {
+         /* Sparse images must be aligned to the sparse block size */
+         uint64_t alignment =
+            MAX2(pan_choose_gpu_va_alignment(dev->kmod.vm, va_range),
+                 STANDARD_SPARSE_BLOCK_SIZE_B);
+
+         image->sparse.device_address =
+            panvk_as_alloc(dev, PANVK_NO_EXEC_VA_HEAP, va_range, alignment);
+         if (!image->sparse.device_address) {
+            result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            goto err_destroy_image;
+         }
+
+         for (unsigned plane = 0; plane < image->plane_count; plane++) {
+            panvk_image_plane_bind_addr(dev, &image->planes[plane],
+                                        image->sparse.device_address);
+         }
+
+         if ((image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) ||
+             PANVK_DEBUG(FORCE_BLACKHOLE)) {
+            /* Map last so that we don't have a possibility of getting any more
+             * errors, in which case we'd have to unmap.
+             */
+            struct pan_kmod_vm_op map = {
+               .type = PAN_KMOD_VM_OP_TYPE_MAP,
+               .va = {
+                  .start = image->sparse.device_address,
+                  .size = va_range,
+               },
+               .flags = PAN_KMOD_VM_OP_OP_MAP_SPARSE,
+            };
+
+            int ret = pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE,
+                                       &map, 1);
+            if (ret) {
+               result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+               goto err_free_va;
+            }
          }
       }
    }
@@ -920,18 +935,23 @@ panvk_DestroyImage(VkDevice _device, VkImage _image,
                                    image->sparse.device_address, va_range,
                                    VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
 
-      struct pan_kmod_vm_op unmap = {
-         .type = PAN_KMOD_VM_OP_TYPE_UNMAP,
-         .va = {
-            .start = image->sparse.device_address,
-            .size = va_range,
-         },
-      };
-      ASSERTED int ret = pan_kmod_vm_bind(
-         device->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &unmap, 1);
-      assert(!ret);
+      if (image->sparse.kbase_sparse) {
+         pan_kmod_kbase_sparse_destroy(device->kmod.dev,
+                                       image->sparse.kbase_sparse);
+      } else {
+         struct pan_kmod_vm_op unmap = {
+            .type = PAN_KMOD_VM_OP_TYPE_UNMAP,
+            .va = {
+               .start = image->sparse.device_address,
+               .size = va_range,
+            },
+         };
+         ASSERTED int ret = pan_kmod_vm_bind(
+            device->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &unmap, 1);
+         assert(!ret);
 
-      panvk_as_free(device, image->sparse.device_address, va_range);
+         panvk_as_free(device, image->sparse.device_address, va_range);
+      }
    } else {
       panvk_image_report_binding(device, image,
                                  VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
@@ -1050,7 +1070,7 @@ panvk_image_get_sparse_binding_granularity(struct panvk_image *image)
    if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)
       return panvk_get_sparse_block_desc(image->vk.image_type, image->vk.format).size_B;
 
-   return panvk_get_gpu_page_size(dev);
+   return pan_kmod_dev_is_kbase(dev->kmod.dev) ? 65536 : panvk_get_gpu_page_size(dev);
 }
 
 static void

@@ -5,12 +5,14 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <pthread.h>
 #include "panvk_buffer.h"
 #include "panvk_device.h"
 #include "panvk_device_memory.h"
 #include "panvk_image.h"
 #include "panvk_macros.h"
 #include "pan_layout.h"
+#include "kmod/kbase_kmod.h"
 
 #include "vk_drm_syncobj.h"
 #include "vk_log.h"
@@ -408,11 +410,138 @@ panvk_async_bind_do(struct panvk_async_bind *submit,
    return panvk_async_bind_process_signals(submit);
 }
 
+static VkResult
+vega_sparse_apply(struct vk_queue *vk_queue,
+                          struct vk_queue_submit *vk_submit)
+{
+   struct panvk_device *device = to_panvk_device(vk_queue->base.device);
+
+   for (uint32_t i = 0; i < vk_submit->buffer_bind_count; i++) {
+      VK_FROM_HANDLE(panvk_buffer, buf, vk_submit->buffer_binds[i].buffer);
+      assert(buf->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT);
+
+
+      for (uint32_t j = 0; j < vk_submit->buffer_binds[i].bindCount; j++) {
+         const VkSparseMemoryBind *mbind = &vk_submit->buffer_binds[i].pBinds[j];
+         VK_FROM_HANDLE(panvk_device_memory, mem, mbind->memory);
+         uint64_t sz = mbind->size == VK_WHOLE_SIZE
+                          ? buf->vk.size - mbind->resourceOffset
+                          : mbind->size;
+         if (pan_kmod_kbase_sparse_bind(device->kmod.dev, buf->kbase_sparse,
+                                        mbind->resourceOffset, sz,
+                                        mem ? mem->bo : NULL,
+                                        mbind->memoryOffset))
+            return vk_queue_set_lost(vk_queue, "kbase sparse buffer bind failed");
+      }
+      if (pan_kmod_kbase_sparse_commit(device->kmod.dev, buf->kbase_sparse))
+         return vk_queue_set_lost(vk_queue, "sparse buffer remap failed");
+   }
+
+   for (uint32_t i = 0; i < vk_submit->image_opaque_bind_count; i++) {
+      VK_FROM_HANDLE(panvk_image, image,
+                     vk_submit->image_opaque_binds[i].image);
+      assert(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT);
+
+
+      for (uint32_t j = 0; j < vk_submit->image_opaque_binds[i].bindCount; j++) {
+         const VkSparseMemoryBind *mbind =
+            &vk_submit->image_opaque_binds[i].pBinds[j];
+         VK_FROM_HANDLE(panvk_device_memory, mem, mbind->memory);
+         if (pan_kmod_kbase_sparse_bind(device->kmod.dev,
+                                        image->sparse.kbase_sparse,
+                                        mbind->resourceOffset, mbind->size,
+                                        mem ? mem->bo : NULL,
+                                        mbind->memoryOffset))
+            return vk_queue_set_lost(vk_queue, "kbase sparse image opaque bind failed");
+      }
+      if (pan_kmod_kbase_sparse_commit(device->kmod.dev, image->sparse.kbase_sparse))
+         return vk_queue_set_lost(vk_queue, "sparse image remap failed");
+   }
+
+   for (uint32_t i = 0; i < vk_submit->image_bind_count; i++) {
+      VK_FROM_HANDLE(panvk_image, image, vk_submit->image_binds[i].image);
+      assert(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT);
+      assert(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT);
+      struct panvk_sparse_block_desc sblock =
+         panvk_get_sparse_block_desc(image->vk.image_type, image->vk.format);
+
+
+      for (uint32_t j = 0; j < vk_submit->image_binds[i].bindCount; j++) {
+         const VkSparseImageMemoryBind *ibind =
+            &vk_submit->image_binds[i].pBinds[j];
+         VkOffset3D max = {
+            ibind->offset.x + ibind->extent.width,
+            ibind->offset.y + ibind->extent.height,
+            ibind->offset.z + ibind->extent.depth,
+         };
+         struct panvk_sparse_block_memory_bind bind = {
+            .plane_index = 0,
+            .level = ibind->subresource.mipLevel,
+            .layer = ibind->subresource.arrayLayer,
+            .offset = {},
+            .extent = sblock.extent,
+            .mem = ibind->memory,
+            .mem_offset = ibind->memoryOffset,
+         };
+         for (bind.offset.z = ibind->offset.z; bind.offset.z < max.z;
+              bind.offset.z += sblock.extent.depth) {
+            for (bind.offset.y = ibind->offset.y; bind.offset.y < max.y;
+                 bind.offset.y += sblock.extent.height) {
+               for (bind.offset.x = ibind->offset.x; bind.offset.x < max.x;
+                    bind.offset.x += sblock.extent.width) {
+                  VkSparseMemoryBind mbind = image_to_mem_bind(image, &bind);
+                  VK_FROM_HANDLE(panvk_device_memory, mem, mbind.memory);
+                  if (pan_kmod_kbase_sparse_bind(
+                         device->kmod.dev, image->sparse.kbase_sparse,
+                         mbind.resourceOffset, mbind.size,
+                         mem ? mem->bo : NULL, mbind.memoryOffset))
+                     return vk_queue_set_lost(vk_queue, "kbase sparse image bind failed");
+                  bind.mem_offset += sblock.size_B;
+               }
+            }
+         }
+      }
+      if (pan_kmod_kbase_sparse_commit(device->kmod.dev, image->sparse.kbase_sparse))
+         return vk_queue_set_lost(vk_queue, "sparse image remap failed");
+   }
+
+   return VK_SUCCESS;
+}
+
+static VkResult
+panvk_kbase_queue_vm_bind(struct vk_queue *vk_queue,
+                          struct vk_queue_submit *vk_submit)
+{
+   static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+   struct panvk_device *device = to_panvk_device(vk_queue->base.device);
+
+   for (uint32_t i = 0; i < vk_submit->wait_count; i++) {
+      VkResult res = vk_sync_wait(&device->vk, vk_submit->waits[i].sync,
+                                  vk_submit->waits[i].wait_value,
+                                  VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      if (res != VK_SUCCESS)
+         return vk_queue_set_lost(vk_queue, "kbase sparse wait failed");
+   }
+
+   pthread_mutex_lock(&lock);
+   VkResult ret = vega_sparse_apply(vk_queue, vk_submit);
+   pthread_mutex_unlock(&lock);
+   if (ret != VK_SUCCESS)
+      return ret;
+   if (vk_submit->signal_count &&
+       vk_sync_signal_many(&device->vk, vk_submit->signal_count,
+                           vk_submit->signals) != VK_SUCCESS)
+      return vk_queue_set_lost(vk_queue, "sparse signal failed");
+   return VK_SUCCESS;
+}
+
 VkResult
 panvk_queue_vm_bind(struct vk_queue *vk_queue,
                     struct vk_queue_submit *vk_submit, uint32_t syncobj_handle)
 {
    struct panvk_device *device = to_panvk_device(vk_queue->base.device);
+   if (pan_kmod_dev_is_kbase(device->kmod.dev))
+      return panvk_kbase_queue_vm_bind(vk_queue, vk_submit);
    struct panvk_async_bind submit;
    VkResult result = VK_SUCCESS;
 

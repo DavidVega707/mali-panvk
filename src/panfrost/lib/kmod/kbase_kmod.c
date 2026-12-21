@@ -3904,6 +3904,178 @@ pan_kmod_kbase_csf_wait(struct pan_kmod_kbase_csf_group *g, uint64_t seq, int64_
    return done;
 }
 
+/* VegaVK experimental kbase sparse residency. Resources use a private sink
+ * tile for non-resident pages. Vulkan nonResidentStrict remains false.
+ * Rebuild once per batch, never advertise a relocated alias to descriptors
+ * that may already have been recorded. */
+struct vega_sparse {
+   struct pan_kmod_bo *sink;
+   void *va;
+   uint64_t tiles, mapped_tiles;
+   struct kbase_mem_aliasing_info entries[];
+};
+
+static int
+vega_alias(struct pan_kmod_dev *dev, struct vega_sparse *res)
+{
+   union kbase_ioctl_mem_alias req = {
+      .in = {
+         .flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
+                  BASE_MEM_PROT_CPU_RD | BASE_MEM_COHERENT_LOCAL,
+         .stride = 16,
+         .nents = res->mapped_tiles,
+         .aliasing_info = (uintptr_t)res->entries,
+      },
+   };
+   size_t bytes = res->mapped_tiles * 65536;
+   void *old = res->va;
+   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_ALIAS, &req)) {
+      mesa_loge("VegaVK sparse MEM_ALIAS failed (%d)", errno);
+      return -1;
+   }
+   if (req.out.va_pages != res->mapped_tiles * 16 ||
+       (old && munmap(old, bytes))) {
+      struct kbase_ioctl_mem_free release = {.gpu_addr = req.out.gpu_va};
+      pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_FREE, &release);
+      return -1;
+   }
+   res->va = NULL;
+   /* kbase SAME_VA picks the address. Never force replacement of a mapping
+    * owned by another thread. Reject a moved VA and stop this queue. */
+   void *p = mmap(NULL, bytes, PROT_READ, MAP_SHARED, dev->fd,
+                  (off_t)req.out.gpu_va);
+   if (p == MAP_FAILED) {
+      struct kbase_ioctl_mem_free release = {.gpu_addr = req.out.gpu_va};
+      pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_FREE, &release);
+      return -1;
+   }
+   if (!p || ((uintptr_t)p & 65535) || (old && old != p)) {
+      munmap(p, bytes);
+      mesa_loge("VegaVK sparse: kbase did not preserve aligned VA");
+      return -1;
+   }
+   res->va = p;
+   return 0;
+}
+
+void
+pan_kmod_kbase_sparse_destroy(struct pan_kmod_dev *dev, void *handle)
+{
+   struct vega_sparse *res = handle;
+   if (!res)
+      return;
+   if (res->va)
+      munmap(res->va, res->mapped_tiles * 65536);
+   if (res->sink)
+      pan_kmod_bo_put(res->sink);
+   free(res);
+}
+
+uint64_t
+pan_kmod_kbase_sparse_create(struct pan_kmod_dev *dev, uint64_t size, void **handle)
+{
+   if (!size || size > (1ull << 30) || getpagesize() != 4096)
+      return 0;
+   uint64_t tiles = DIV_ROUND_UP(size, 65536);
+   /* A 2 MiB minimum gives the same kbase alignment as repeated BOs. */
+   uint64_t n = MAX2(tiles, 32);
+   struct vega_sparse *res = calloc(1, sizeof(*res) + n * sizeof(res->entries[0]));
+   if (!res)
+      return 0;
+   res->tiles = tiles;
+   res->mapped_tiles = n;
+   res->sink = pan_kmod_bo_alloc(dev, NULL, 65536, 0);
+   if (!res->sink)
+      goto fail;
+   struct kbase_kmod_bo *sink = container_of(res->sink, struct kbase_kmod_bo, base);
+   memset(sink->anchor, 0, 65536);
+   for (uint64_t i = 0; i < n; ++i)
+      res->entries[i] = (struct kbase_mem_aliasing_info){
+         .handle = sink->gpu_va, .length = 16,
+      };
+   if (vega_alias(dev, res))
+      goto fail;
+   *handle = res;
+   return (uintptr_t)res->va;
+fail:
+   pan_kmod_kbase_sparse_destroy(dev, res);
+   return 0;
+}
+
+/* Caller holds the sparse submit mutex. Validate all arithmetic before
+ * writing a tile entry. A failure terminates the submitting queue. */
+int
+pan_kmod_kbase_sparse_bind(struct pan_kmod_dev *dev, void *handle,
+                          uint64_t offset, uint64_t size, struct pan_kmod_bo *bo,
+                          uint64_t mem_offset)
+{
+   struct vega_sparse *res = handle;
+   if (!res || !res->va || !size || offset % 65536 ||
+       offset >= res->tiles * 65536 || size > res->tiles * 65536 - offset)
+      return -1;
+   uint64_t count = DIV_ROUND_UP(size, 65536);
+   if (bo && (bo->dev != dev || mem_offset % 65536 ||
+              mem_offset > bo->size || count * 65536 > bo->size - mem_offset))
+      return -1;
+   struct kbase_kmod_bo *src =
+      container_of(bo ? bo : res->sink, struct kbase_kmod_bo, base);
+   for (uint64_t i = 0; i < count; ++i)
+      res->entries[offset / 65536 + i] = (struct kbase_mem_aliasing_info){
+         .handle = src->gpu_va,
+         .offset = bo ? mem_offset / 4096 + i * 16 : 0,
+         .length = 16,
+      };
+   return 0;
+}
+
+int
+pan_kmod_kbase_sparse_commit(struct pan_kmod_dev *dev, void *handle)
+{
+   struct kbase_kmod_dev *kd = container_of(dev, struct kbase_kmod_dev, base);
+   struct kbase_csf_dev *c = kd->csfq;
+   if (!handle || !c)
+      return -1;
+   /* A whole alias is replaced. Drain even work on unaffected tiles, then
+    * keep group submission locked through the address check. */
+   const uint64_t deadline = ks_now() + 5000000000ull;
+   while (ks_now() < deadline) {
+      pthread_mutex_lock(&c->lock);
+      bool busy = false;
+      list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link)
+         busy |= g->nr_subs != 0;
+      if (!busy) {
+         int result = vega_alias(dev, handle);
+         pthread_mutex_unlock(&c->lock);
+         return result;
+      }
+      pthread_mutex_unlock(&c->lock);
+      kbase_csf_pump(c, false, -1, false);
+      usleep(100);
+   }
+   mesa_loge("VegaVK sparse: group drain timeout");
+   return -1;
+}
+
+bool
+pan_kmod_kbase_sparse_probe(struct pan_kmod_dev *dev)
+{
+   if (getpagesize() != 4096 || (dev->props.gpu_id >> 16) != 0xc870)
+      return false;
+   void *h = NULL;
+   struct pan_kmod_bo *bo = pan_kmod_bo_alloc(dev, NULL, 65536, 0);
+   if (!bo)
+      return false;
+   bool ok = pan_kmod_kbase_sparse_create(dev, 2 * 65536, &h) &&
+             !pan_kmod_kbase_sparse_bind(dev, h, 0, 65536, bo, 0) &&
+             !pan_kmod_kbase_sparse_commit(dev, h) &&
+             !pan_kmod_kbase_sparse_bind(dev, h, 0, 65536, NULL, 0) &&
+             !pan_kmod_kbase_sparse_commit(dev, h);
+   pan_kmod_kbase_sparse_destroy(dev, h);
+   pan_kmod_bo_put(bo);
+   mesa_logi("VegaVK sparse MEM_ALIAS probe=%s", ok ? "pass" : "fallback");
+   return ok;
+}
+
 int
 pan_kmod_kbase_csf_fence_fd(struct pan_kmod_kbase_csf_group *g, uint64_t seq)
 {
