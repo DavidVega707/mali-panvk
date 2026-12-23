@@ -569,7 +569,8 @@ panvk_per_arch(get_physical_device_features)(
       /* VK_EXT_depth_bias_control */
       .depthBiasControl = true,
       .leastRepresentableValueForceUnormRepresentation = false,
-      .floatRepresentation = false,
+      .floatRepresentation =
+         PAN_ARCH >= 12 && debug_get_bool_option("VEGAVK_FLOAT_DEPTH_BIAS", true),
       .depthBiasExact = true,
 
       /* VK_EXT_depth_clamp_control */

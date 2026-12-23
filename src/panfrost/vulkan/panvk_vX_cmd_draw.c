@@ -13,6 +13,9 @@
 
 #include "kmod/kbase_kmod.h"
 #include "pan_desc.h"
+#if PAN_ARCH >= 12
+#include "pan_encoder.h"
+#endif
 #include "pan_util.h"
 #include "poly/geometry.h"
 
@@ -1050,11 +1053,48 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
                      (0.5f * viewport->width) + viewport->x);
       set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.y,
                      (0.5f * viewport->height) + viewport->y);
-      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.z,
-                     vp->depth_clip_negative_one_to_one ?
-                        0.5f * (z_min + z_max) : z_min);
-
+      cmdbuf->state.gfx.vp_offset_z_unbiased =
+         vp->depth_clip_negative_one_to_one ? 0.5f * (z_min + z_max) : z_min;
    }
+
+#if PAN_ARCH >= 12
+   if (dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORTS) ||
+       dyn_gfx_state_dirty(cmdbuf, VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
+       dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLIP_ENABLE) ||
+       dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLAMP_ENABLE) ||
+       dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_BIAS_ENABLE) ||
+       dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_BIAS_FACTORS) ||
+       gfx_state_dirty(cmdbuf, RENDER_STATE)) {
+      const struct vk_rasterization_state *rs =
+         &cmdbuf->vk.dynamic_graphics_state.rs;
+      float bias_z = 0.0f;
+
+      if (rs->depth_bias.enable &&
+          rs->depth_bias.representation ==
+             VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT &&
+          rs->depth_bias.slope_factor != 0.0f &&
+          rs->depth_bias.constant_factor != 0.0f &&
+          rs->depth_bias.clamp == 0.0f) {
+         const enum pipe_format zfmt =
+            cmdbuf->state.gfx.render.fb.layout.z_format;
+         if (zfmt != PIPE_FORMAT_NONE &&
+             pan_get_z_internal_format(zfmt) == MALI_Z_INTERNAL_FORMAT_D32) {
+            bias_z = rs->depth_bias.constant_factor;
+         }
+      }
+
+      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.z,
+                     cmdbuf->state.gfx.vp_offset_z_unbiased + bias_z);
+   }
+#else
+   if (dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORTS) ||
+       dyn_gfx_state_dirty(cmdbuf, VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
+       dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLIP_ENABLE) ||
+       dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLAMP_ENABLE)) {
+      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.z,
+                     cmdbuf->state.gfx.vp_offset_z_unbiased);
+   }
+#endif
 
    if (dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP))
       prepare_iam_sysvals(cmdbuf, dirty_sysvals);

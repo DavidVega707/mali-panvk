@@ -2554,9 +2554,48 @@ build_zsd(struct panvk_cmd_buffer *cmdbuf, struct pan_earlyzs_state earlyzs,
       cfg.depth_bias_enable = rs->depth_bias.enable;
       cfg.depth_function = test_z ? translate_compare_func(ds->depth.compare_op)
                                   : MALI_FUNC_ALWAYS;
-      cfg.depth_units = rs->depth_bias.constant_factor;
-      cfg.depth_factor = rs->depth_bias.slope_factor;
-      cfg.depth_bias_clamp = rs->depth_bias.clamp;
+      float units = rs->depth_bias.constant_factor;
+      float slope = rs->depth_bias.slope_factor;
+      float clamp = rs->depth_bias.clamp;
+#if PAN_ARCH >= 12
+      if (rs->depth_bias.enable &&
+          rs->depth_bias.representation ==
+             VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT) {
+         const enum pipe_format zfmt =
+            cmdbuf->state.gfx.render.fb.layout.z_format;
+         if (zfmt != PIPE_FORMAT_NONE) {
+            const enum mali_z_internal_format zifmt =
+               pan_get_z_internal_format(zfmt);
+            if (zifmt == MALI_Z_INTERNAL_FORMAT_D16) {
+               units = rs->depth_bias.constant_factor * 65536.0f;
+            } else if (zifmt == MALI_Z_INTERNAL_FORMAT_D24) {
+               units = rs->depth_bias.constant_factor * 16777216.0f;
+            } else if (slope == 0.0f) {
+               float eff = rs->depth_bias.constant_factor;
+               if (clamp > 0.0f)
+                  eff = MIN2(eff, clamp);
+               else if (clamp < 0.0f)
+                  eff = MAX2(eff, clamp);
+               if (eff == 0.0f) {
+                  cfg.depth_bias_enable = false;
+                  units = 0.0f;
+                  clamp = 0.0f;
+               } else {
+                  units = eff > 0.0f ? INFINITY : -INFINITY;
+                  clamp = eff;
+               }
+            } else if (clamp == 0.0f &&
+                       rs->depth_bias.constant_factor != 0.0f) {
+               /* Constant bias is applied via sysvals.viewport.offset.z;
+                * keep only slope_factor on the hardware ZSD path. */
+               units = 0.0f;
+            }
+         }
+      }
+#endif
+      cfg.depth_units = units;
+      cfg.depth_factor = slope;
+      cfg.depth_bias_clamp = clamp;
    }
 
    *zsd_gpu = zsd.gpu;
@@ -2581,7 +2620,8 @@ prepare_ds(struct panvk_cmd_buffer *cmdbuf, struct pan_earlyzs_state earlyzs)
                 dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_BIAS_FACTORS) ||
                 dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_COVERAGE_ENABLE) ||
                 dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP) ||
-                fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, OQ);
+                fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, OQ) ||
+                gfx_state_dirty(cmdbuf, RENDER_STATE);
 
    if (!dirty)
       return VK_SUCCESS;

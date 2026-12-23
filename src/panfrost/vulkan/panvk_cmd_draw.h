@@ -217,6 +217,9 @@ struct panvk_cmd_graphics_state {
    uint32_t idvs_sr[64];
 #endif
    struct panvk_graphics_sysvals sysvals;
+   /* Unshifted viewport.offset.z for depth clamp/range when FLOAT depth bias
+    * shifts sysvals.viewport.offset.z on D32_SFLOAT sloped draws. */
+   float vp_offset_z_unbiased;
 
 #if PAN_ARCH < 9
    struct panvk_shader_link link;
@@ -436,9 +439,9 @@ panvk_depth_range(const struct panvk_cmd_graphics_state *state,
    }
 
    float a = vp->depth_clip_negative_one_to_one ?
-      state->sysvals.viewport.offset.z - state->sysvals.viewport.scale.z :
-      state->sysvals.viewport.offset.z;
-   float b = state->sysvals.viewport.offset.z + state->sysvals.viewport.scale.z;
+      state->vp_offset_z_unbiased - state->sysvals.viewport.scale.z :
+      state->vp_offset_z_unbiased;
+   float b = state->vp_offset_z_unbiased + state->sysvals.viewport.scale.z;
    *z_min = MIN2(a, b);
    *z_max = MAX2(a, b);
 }
