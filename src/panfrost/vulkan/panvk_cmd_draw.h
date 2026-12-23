@@ -444,15 +444,26 @@ panvk_depth_range(const struct panvk_cmd_graphics_state *state,
 }
 
 #if PAN_ARCH >= 9
-/* A geometry shader writing gl_ViewportIndex can put a primitive in any viewport: the tiler's one
- * box is then the union of them all, with the union of their depth ranges, and the fragment
- * shader keeps each primitive inside its own (panvk_nir_lower_viewport_scissor_fs). */
+static inline bool
+panvk_pre_rast_writes_viewport(const struct panvk_cmd_graphics_state *state)
+{
+   if (state->gs.app_shader)
+      return panvk_shader_only_variant(state->gs.app_shader)->gs.writes_viewport;
+   if (state->tess.tes)
+      return panvk_shader_only_variant(state->tess.tes)->gs.writes_viewport;
+   if (state->vs.shader)
+      return panvk_shader_hw_variant(state->vs.shader)->gs.writes_viewport;
+   return false;
+}
+
+/* A pre-rasterization shader writing gl_ViewportIndex can put a primitive in any viewport: the
+ * tiler's one box is then the union of them all, with the union of their depth ranges, and the
+ * fragment shader keeps each primitive inside its own (panvk_nir_lower_viewport_scissor_fs). */
 static inline bool
 panvk_multi_viewport(const struct panvk_cmd_graphics_state *state,
                      const struct vk_viewport_state *vp)
 {
-   return vp->viewport_count > 1 && state->gs.app_shader &&
-          panvk_shader_only_variant(state->gs.app_shader)->gs.writes_viewport;
+   return vp->viewport_count > 1 && panvk_pre_rast_writes_viewport(state);
 }
 
 /* The box of viewport 0, clipped by its scissor when `scissored`, or the union of every
