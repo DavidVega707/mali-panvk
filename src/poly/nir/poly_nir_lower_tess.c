@@ -90,6 +90,18 @@ tcs_load_input(nir_builder *b, nir_intrinsic_instr *intr)
    return poly_load_per_vertex_input(b, intr, vertex);
 }
 
+static void
+tcs_store_output(nir_builder *b, nir_def *val, nir_def *addr,
+                 unsigned write_mask)
+{
+   const unsigned comp_bytes = val->bit_size / 8;
+   u_foreach_bit(c, write_mask) {
+      nir_def *caddr = c ? nir_iadd_imm(b, addr, c * comp_bytes) : addr;
+      nir_store_global(b, nir_channel(b, val, c), caddr,
+                       .align_mul = comp_bytes, .write_mask = 0x1);
+   }
+}
+
 static nir_def *
 lower_tcs_impl(nir_builder *b, nir_intrinsic_instr *intr,
                bool can_ignore_shader_out_barriers)
@@ -175,16 +187,16 @@ lower_tcs_impl(nir_builder *b, nir_intrinsic_instr *intr,
              nir_intrinsic_io_semantics(intr).location !=
                 VARYING_SLOT_TESS_LEVEL_INNER);
 
-      nir_store_global(b, intr->src[0].ssa,
+      tcs_store_output(b, intr->src[0].ssa,
                        tcs_out_addr(b, intr, nir_undef(b, 1, 32)),
-                       .write_mask = nir_intrinsic_write_mask(intr));
+                       nir_intrinsic_write_mask(intr));
       return NIR_LOWER_INSTR_PROGRESS_REPLACE;
    }
 
    case nir_intrinsic_store_per_vertex_output: {
-      nir_store_global(b, intr->src[0].ssa,
+      tcs_store_output(b, intr->src[0].ssa,
                        tcs_out_addr(b, intr, intr->src[1].ssa),
-                       .write_mask = nir_intrinsic_write_mask(intr));
+                       nir_intrinsic_write_mask(intr));
       return NIR_LOWER_INSTR_PROGRESS_REPLACE;
    }
 
