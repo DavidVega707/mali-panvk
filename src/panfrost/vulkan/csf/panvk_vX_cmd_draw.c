@@ -3801,7 +3801,7 @@ vt_run_compute(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_varian
       cfg.workgroup_size_x = wg_size;
       cfg.workgroup_size_y = 1;
       cfg.workgroup_size_z = 1;
-      cfg.allow_merging_workgroups = !is_compute || shader->info.cs.allow_merging_workgroups;
+      cfg.allow_merging_workgroups = is_compute && shader->info.cs.allow_merging_workgroups;
    }
    cs_move32_to(b, cs_sr_reg32(b, COMPUTE, WG_SIZE), wg.opaque[0]);
    cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_OFFSET_X), 0);
