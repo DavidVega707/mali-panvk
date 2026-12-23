@@ -795,13 +795,27 @@ prepare_gs_viewports(struct panvk_cmd_buffer *cmdbuf, BITSET_WORD *dirty_sysvals
 {
 #if PAN_ARCH < 9
    const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
+   const bool active = gs && panvk_shader_only_variant(gs)->gs.writes_viewport;
 #else
-   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.app_shader;
+   const bool active = panvk_pre_rast_writes_viewport(&cmdbuf->state.gfx);
 #endif
+   const bool dirty =
+      gfx_state_dirty(cmdbuf, VS) ||
+      gfx_state_dirty(cmdbuf, GS) ||
+      dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORTS) ||
+      dyn_gfx_state_dirty(cmdbuf, VP_SCISSORS) ||
+      dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORT_COUNT) ||
+      dyn_gfx_state_dirty(cmdbuf, VP_SCISSOR_COUNT) ||
+      dyn_gfx_state_dirty(cmdbuf, VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
+      dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLIP_ENABLE) ||
+      (active != (cmdbuf->state.gfx.gs.viewports != 0));
+   if (!dirty)
+      return;
+
    uint64_t rects = 0;
 
    cmdbuf->state.gfx.gs.viewports = 0;
-   if (gs && panvk_shader_only_variant(gs)->gs.writes_viewport) {
+   if (active) {
       const struct vk_rasterization_state *rs = &cmdbuf->vk.dynamic_graphics_state.rs;
       const struct vk_viewport_state *vp = &cmdbuf->vk.dynamic_graphics_state.vp;
       struct pan_ptr mem =

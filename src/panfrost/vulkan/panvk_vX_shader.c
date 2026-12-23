@@ -2220,6 +2220,163 @@ panvk_nir_lower_cull_vs(nir_shader *nir, unsigned clip_count)
  * draw path fills (fs.viewport_rects).
  */
 static bool
+panvk_nir_lower_viewport_index_vs(nir_shader *nir)
+{
+#if PAN_ARCH < 10
+   return false;
+#else
+   nir_variable *vp_var =
+      nir_find_variable_with_location(nir, nir_var_shader_out,
+                                      VARYING_SLOT_VIEWPORT);
+   if (!vp_var)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+
+   /* Track the viewport index written by the vertex shader so position
+    * transformation uses the same value even across control flow or output
+    * copy order. */
+   nir_variable *vpi_tmp =
+      nir_local_variable_create(impl, glsl_uint_type(), "panvk_vpi_tmp");
+   nir_store_var(&b, vpi_tmp, nir_imm_int(&b, 0), 0x1);
+
+   vp_var->data.location = PANVK_GS_VIEWPORT_INDEX_SLOT;
+   vp_var->data.interpolation = INTERP_MODE_FLAT;
+   nir->info.outputs_written &= ~VARYING_BIT_VIEWPORT;
+   nir->info.outputs_written |= VARYING_BIT_CLIP_VERTEX;
+
+   struct util_dynarray pos_stores = UTIL_DYNARRAY_INIT;
+   nir_intrinsic_instr *last_vpi = NULL;
+   bool found_vpi = false;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_output)
+            continue;
+         nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+         if (sem.location == VARYING_SLOT_VIEWPORT) {
+            sem.location = PANVK_GS_VIEWPORT_INDEX_SLOT;
+            nir_intrinsic_set_io_semantics(intr, sem);
+            b.cursor = nir_before_instr(&intr->instr);
+            nir_store_var(&b, vpi_tmp, intr->src[0].ssa, 0x1);
+            last_vpi = intr;
+            found_vpi = true;
+         } else if (sem.location == VARYING_SLOT_POS) {
+            util_dynarray_append(&pos_stores, intr);
+         }
+      }
+   }
+
+   if (!found_vpi) {
+      util_dynarray_fini(&pos_stores);
+      nir_progress(true, impl, nir_metadata_none);
+      return true;
+   }
+
+   util_dynarray_foreach(&pos_stores, nir_intrinsic_instr *, pstore) {
+      nir_intrinsic_instr *pos = *pstore;
+      if (last_vpi && pos->instr.block == last_vpi->instr.block) {
+         nir_instr_remove(&pos->instr);
+         nir_instr_insert(nir_after_instr(&last_vpi->instr), &pos->instr);
+      }
+
+      b.cursor = nir_before_instr(&pos->instr);
+      nir_def *clip = pos->src[0].ssa;
+      nir_def *vpi = nir_load_var(&b, vpi_tmp);
+      nir_def *rects = load_sysval(&b, graphics, 64, fs.viewport_rects);
+
+      nir_def *scale_t, *offset_t, *scale_e, *offset_e;
+      nir_push_if(&b, nir_ine_imm(&b, rects, 0));
+      {
+         nir_def *xf0 =
+            nir_iadd_imm(&b, rects, -(int64_t)(PANVK_GS_MAX_VIEWPORTS * 24));
+         nir_def *idx =
+            nir_umin(&b, vpi, nir_imm_int(&b, PANVK_GS_MAX_VIEWPORTS - 1));
+         nir_def *xfi = nir_iadd(&b, xf0, nir_u2u64(&b, nir_imul_imm(&b, idx, 24)));
+         nir_def *sc[3], *of[3];
+         for (unsigned k = 0; k < 3; k++) {
+            sc[k] = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, xfi, k * 4),
+                                    .align_mul = 4);
+            of[k] = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, xfi, 12 + k * 4),
+                                    .align_mul = 4);
+         }
+         scale_t = nir_vec(&b, sc, 3);
+         offset_t = nir_vec(&b, of, 3);
+      }
+      nir_push_else(&b, NULL);
+      {
+         scale_e = nir_load_viewport_scale(&b);
+         offset_e = nir_load_viewport_offset(&b);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_def *scale = nir_if_phi(&b, scale_t, scale_e);
+      nir_def *offset = nir_if_phi(&b, offset_t, offset_e);
+
+      nir_def *w_recip = nir_fclamp(&b, nir_frcp(&b, nir_channel(&b, clip, 3)),
+                                    nir_imm_float(&b, -32768.0f),
+                                    nir_imm_float(&b, 32768.0f));
+      nir_def *ndc = nir_fmul(&b, nir_trim_vector(&b, clip, 3),
+                              nir_replicate(&b, w_recip, 3));
+      nir_def *scr = nir_ffma(&b, ndc, scale, offset);
+      nir_def *out = nir_vec4(&b, nir_channel(&b, scr, 0),
+                              nir_channel(&b, scr, 1),
+                              nir_channel(&b, scr, 2), w_recip);
+      nir_src_rewrite(&pos->src[0], out);
+   }
+
+   util_dynarray_fini(&pos_stores);
+   nir_progress(true, impl, nir_metadata_none);
+   return true;
+#endif
+}
+
+static bool
+panvk_nir_lower_viewport_index_fs(nir_shader *nir, int prev_gs_viewport)
+{
+   nir_variable *vp_var =
+      nir_find_variable_with_location(nir, nir_var_shader_in,
+                                      VARYING_SLOT_VIEWPORT);
+   if (!vp_var)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (prev_gs_viewport == 0) {
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_deref)
+               continue;
+            if (nir_intrinsic_get_var(intr, 0) != vp_var)
+               continue;
+            b.cursor = nir_before_instr(instr);
+            nir_def_replace(&intr->def,
+                            nir_imm_zero(&b, intr->def.num_components,
+                                         intr->def.bit_size));
+         }
+      }
+      exec_node_remove(&vp_var->node);
+      nir->info.inputs_read &= ~VARYING_BIT_VIEWPORT;
+      nir_progress(true, impl, nir_metadata_control_flow);
+      return true;
+   }
+
+   vp_var->data.location = PANVK_GS_VIEWPORT_INDEX_SLOT;
+   vp_var->data.interpolation = INTERP_MODE_FLAT;
+   nir->info.inputs_read &= ~VARYING_BIT_VIEWPORT;
+   nir->info.inputs_read |= VARYING_BIT_CLIP_VERTEX;
+   nir_progress(true, impl, nir_metadata_all);
+   return true;
+}
+
+static bool
 panvk_nir_lower_viewport_scissor_fs(nir_shader *nir)
 {
    nir_variable *in =
@@ -2573,15 +2730,21 @@ panvk_compile_shader(struct panvk_device *dev,
 #endif
 
          struct pan_varying_layout varying_layout;
+         struct pan_compile_inputs hw_inputs = inputs;
          if (v == PANVK_VS_VARIANT_HW) {
+            if (PAN_ARCH >= 10 &&
+                panvk_nir_lower_viewport_index_vs(nir)) {
+               variant->gs.writes_viewport = true;
+               hw_inputs.vs_keep_clip_space = true;
+            }
             pan_varying_collect_formats(&varying_layout, nir, PAN_ARCH);
             pan_build_varying_layout_compact(&varying_layout, nir, PAN_ARCH);
-            inputs.varying_layout = &varying_layout;
+            hw_inputs.varying_layout = &varying_layout;
          }
 
          variant->own_bin = true;
 
-         result = panvk_compile_nir(dev, nir, info->flags, &inputs, state,
+         result = panvk_compile_nir(dev, nir, info->flags, &hw_inputs, state,
                                     noperspective_varyings,
                                     &shader->desc_info, variant);
 
@@ -2638,6 +2801,7 @@ panvk_compile_shader(struct panvk_device *dev,
          prev_cull_count = 0;
       }
       NIR_PASS(_, nir, panvk_nir_lower_clip_cull_fs, prev_clip_count, prev_cull_count);
+      NIR_PASS(_, nir, panvk_nir_lower_viewport_index_fs, prev_gs_viewport);
       const bool need_vp_scissor =
          prev_gs_viewport > 0 ||
          (prev_gs_viewport < 0 &&
@@ -3120,6 +3284,8 @@ compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                pan_varying_layout_require_layout(vs_varying_layout);
                prev_clip_count = variant->gs.vs_clip_count;
                prev_cull_count = variant->gs.vs_cull_count;
+               if (infos[i - 1].stage == MESA_SHADER_VERTEX)
+                  prev_gs_viewport = variant->gs.writes_viewport ? 1 : 0;
                break;
             }
          }
