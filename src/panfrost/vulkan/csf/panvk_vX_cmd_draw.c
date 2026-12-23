@@ -144,15 +144,25 @@ generate_fn_set_fbds_provoking_vertex(struct panvk_device *dev,
       /* normal scratch regs */
       struct cs_index scratch_reg = cs_scratch_reg32(&b, 1);
       struct cs_index fbd_addr = cs_scratch_reg64(&b, 2);
+#if PAN_ARCH >= 11
+      struct cs_index mask_reg = cs_scratch_reg32(&b, 4);
+      cs_move32_to(&b, mask_reg, ~(1u << 14));
+#endif
 
-      cs_add_imm64(&b, fbd_addr, cs_sr_reg64(&b, FRAGMENT, FBD_POINTER), 0);
+      const uint32_t fbd_tag = get_fbd_tag(has_zs_ext, rt_count);
+      cs_add_imm64(&b, fbd_addr, cs_sr_reg64(&b, FRAGMENT, FBD_POINTER),
+                   -(int32_t)fbd_tag);
 
       cs_while(&b, MALI_CS_CONDITION_GREATER, fbd_count) {
          /* provoking_vertex flag is bit 14 of word 11 */
          unsigned offset = 11 * 4;
          cs_load32_to(&b, scratch_reg, fbd_addr, offset);
          cs_flush_loads(&b);
+#if PAN_ARCH >= 11
+         cs_and32(&b, scratch_reg, scratch_reg, mask_reg);
+#else
          cs_add_imm32(&b, scratch_reg, scratch_reg, -(1 << 14));
+#endif
          cs_store32(&b, scratch_reg, fbd_addr, offset);
          cs_flush_stores(&b);
 
