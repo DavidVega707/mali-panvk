@@ -200,7 +200,7 @@ bool panvk_nir_lower_gs(struct nir_shader *nir, const struct panvk_gs_lower_opti
 
 /* The device heap the tessellator allocates from, and the most indices one draw's tess eval job
  * runs: its output buffers are sized for this before the GPU knows the real count. */
-#define PANVK_TESS_HEAP_SIZE    (64u << 20)
+#define PANVK_TESS_HEAP_SIZE    (320u << 20)
 #define PANVK_TESS_MAX_INDICES  (1u << 18)
 
 /* The tessellator's grid for an indirect draw, whose patch count only the GPU knows: each thread
