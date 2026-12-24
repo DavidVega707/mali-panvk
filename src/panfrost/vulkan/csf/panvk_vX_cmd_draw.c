@@ -4443,11 +4443,22 @@ tess_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw, u
    if (!nr_patches || !recs || (uint64_t)nr_patches * tcs->gs.tcs_output_stride > (64u << 20))
       return;
 
+   /* Partition dev->tess_heap into a poly_heap (COUNT/prefix_sum/domain points)
+    * and an output arena for tes_pos/tes_idx/tes_gen. Size the non-GS index cap
+    * dynamically to fill the arena safely without ever exceeding JOB_SIZE_X (65535 wg). */
+   const uint32_t poly_heap_limit = 64u << 20;
+   const uint32_t arena_cap = PANVK_TESS_HEAP_SIZE - poly_heap_limit;
+   const uint32_t per_idx_bytes = 16u + 4u + tes->gs.rec_stride;
+   const uint32_t max_wg_indices = 65535u * PANVK_GS_WORKGROUP_SIZE;
+   const uint32_t arena_max_indices =
+      MIN2(max_wg_indices, ((arena_cap - 4096u) / per_idx_bytes) & ~63u);
+   const uint32_t max_indices = gs ? PANVK_TESS_MAX_INDICES : arena_max_indices;
+
    /* 64 is maxTessellationGenerationLevel, where a quad domain is 64x64 quads of two
     * triangles. */
    const uint32_t cap =
-      indirect ? PANVK_TESS_MAX_INDICES
-               : MIN2((uint64_t)nr_patches * 64 * 64 * 6, PANVK_TESS_MAX_INDICES);
+      indirect ? MIN2(PANVK_TESS_MAX_INDICES, max_indices)
+               : MIN2((uint64_t)nr_patches * 64 * 64 * 6, max_indices);
 
    enum tess_primitive_mode prim;
    enum gl_tess_spacing spacing;
@@ -4479,8 +4490,6 @@ tess_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw, u
    /* When there is no GS, ring-allocate tes_pos/tes_idx/tes_gen in the upper
     * 48 MiB of dev->tess_heap, only waiting when the ring wraps so small
     * consecutive tess draws pipeline without per-draw tiler drains. */
-   const uint32_t poly_heap_limit = 16u << 20;
-   const uint32_t arena_cap = PANVK_TESS_HEAP_SIZE - poly_heap_limit;
    const uint32_t tes_pos_sz = ALIGN_POT(cap * 16u, 64);
    const uint32_t tes_idx_sz = ALIGN_POT(cap * 4u, 64);
    const uint32_t tes_gen_sz = ALIGN_POT(cap * tes->gs.rec_stride, 64);
