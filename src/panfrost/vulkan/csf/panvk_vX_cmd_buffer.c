@@ -77,7 +77,7 @@ dev_tls_num_knob(const char *env_name, const char *prop_name, uint64_t def)
 static bool
 dev_tls_sparse_enabled(void)
 {
-   return dev_tls_num_knob("PANVK_TLS_SPARSE", "debug.panvk.tls_sparse", 0) != 0;
+   return dev_tls_num_knob("PANVK_TLS_SPARSE", "debug.panvk.tls_sparse", 1) != 0;
 }
 
 static uint64_t
