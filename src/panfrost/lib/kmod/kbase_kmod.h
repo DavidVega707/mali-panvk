@@ -125,6 +125,12 @@ bool pan_kmod_kbase_sync_csf_wait_seq(const uint32_t *handles, unsigned count, c
  * both its GPU and CPU address (CPU read-only). 0 on failure. */
 uint64_t pan_kmod_kbase_bo_map_repeated(struct pan_kmod_bo *bo, unsigned count, uint64_t align);
 void pan_kmod_kbase_unmap_repeated(struct pan_kmod_bo *bo, uint64_t va, unsigned count);
+/* Creates a SAME_VA MEM_ALIAS spanning core_id_range slots of per_core_bytes each:
+ * present cores map to consecutive slabs inside bo, absent cores alias slab 0.
+ * Returns alias VA (also GPU VA), or 0 on failure (errno stored in *out_errno). */
+uint64_t pan_kmod_kbase_bo_alias_cores(struct pan_kmod_bo *bo, uint64_t present_mask,
+                                       unsigned core_id_range, uint64_t per_core_bytes,
+                                       int *out_errno);
 void pan_kmod_kbase_bo_set_tag(struct pan_kmod_bo *bo, const char *tag);
 
 /* ---- CSF (Valhall 2nd gen and later: command stream frontend, kbase UAPI 1.x) -------------- */

@@ -2881,6 +2881,95 @@ pan_kmod_kbase_unmap_repeated(struct pan_kmod_bo *bo, uint64_t va, unsigned coun
    munmap((void *)(uintptr_t)va, bo->size * kbase_repeat_count(bo->size, count));
 }
 
+uint64_t
+pan_kmod_kbase_bo_alias_cores(struct pan_kmod_bo *bo, uint64_t present_mask,
+                              unsigned core_id_range, uint64_t per_core_bytes,
+                              int *out_errno)
+{
+   if (out_errno)
+      *out_errno = 0;
+
+   if (!bo || !bo->dev || !pan_kmod_kbase_is_csf(bo->dev)) {
+      if (out_errno)
+         *out_errno = ENOTSUP;
+      return 0;
+   }
+
+   struct kbase_kmod_bo *kbo = container_of(bo, struct kbase_kmod_bo, base);
+   const long page_sz = sysconf(_SC_PAGESIZE);
+   const uint64_t page = page_sz > 0 ? (uint64_t)page_sz : 4096;
+   const unsigned cores = util_bitcount64(present_mask);
+
+   if (kbo->exec || !cores || cores >= core_id_range || core_id_range > 64 ||
+       !per_core_bytes || (per_core_bytes % page) != 0 ||
+       cores > bo->size / per_core_bytes ||
+       core_id_range > UINT64_MAX / per_core_bytes) {
+      if (out_errno)
+         *out_errno = EINVAL;
+      return 0;
+   }
+
+   const uint64_t stride = per_core_bytes / page;
+   const uint64_t span = per_core_bytes * core_id_range;
+   struct kbase_mem_aliasing_info ai[64];
+   unsigned idx = 0;
+
+   for (unsigned c = 0; c < core_id_range; c++) {
+      const bool present = (present_mask >> c) & 1ull;
+      ai[c] = (struct kbase_mem_aliasing_info){
+         .handle = kbo->gpu_va,
+         .offset = present ? (uint64_t)idx * stride : 0,
+         .length = stride,
+      };
+      if (present)
+         idx++;
+   }
+
+   /* COHERENT_LOCAL matches the backing BO (without BASEP_MEM_GROUP_ID_SHIFT). */
+   union kbase_ioctl_mem_alias req = {
+      .in = {
+         .flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
+                  BASE_MEM_PROT_CPU_RD | BASE_MEM_COHERENT_LOCAL,
+         .stride = stride,
+         .nents = core_id_range,
+         .aliasing_info = (uint64_t)(uintptr_t)ai,
+      },
+   };
+   if (pan_kmod_ioctl(bo->dev->fd, KBASE_IOCTL_MEM_ALIAS, &req)) {
+      const int err = errno;
+      if (out_errno)
+         *out_errno = err;
+      mesa_logw("panvk: device TLS: KBASE_IOCTL_MEM_ALIAS failed (%s), using a full BO",
+                strerror(err));
+      return 0;
+   }
+
+   if (req.out.va_pages != stride * core_id_range) {
+      struct kbase_ioctl_mem_free free_req = {.gpu_addr = req.out.gpu_va};
+      pan_kmod_ioctl(bo->dev->fd, KBASE_IOCTL_MEM_FREE, &free_req);
+      if (out_errno)
+         *out_errno = EINVAL;
+      mesa_logw("panvk: device TLS: alias va_pages mismatch (%" PRIu64 " != %" PRIu64 ")",
+                (uint64_t)req.out.va_pages, stride * core_id_range);
+      return 0;
+   }
+
+   void *ptr = mmap(NULL, span, PROT_READ, MAP_SHARED, bo->dev->fd,
+                    (off_t)req.out.gpu_va);
+   if (ptr == MAP_FAILED) {
+      const int err = errno;
+      if (out_errno)
+         *out_errno = err;
+      mesa_logw("panvk: device TLS: alias mmap failed (%s), using a full BO",
+                strerror(err));
+      struct kbase_ioctl_mem_free free_req = {.gpu_addr = req.out.gpu_va};
+      pan_kmod_ioctl(bo->dev->fd, KBASE_IOCTL_MEM_FREE, &free_req);
+      return 0;
+   }
+
+   return (uint64_t)(uintptr_t)ptr;
+}
+
 /* ---- CSF -------------------------------------------------------------------------------------
  *
  * Valhall 2nd gen and later have no job manager: work is a command stream that the GPU's

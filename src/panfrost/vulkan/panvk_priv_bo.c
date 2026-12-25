@@ -4,6 +4,7 @@
  */
 
 #include <assert.h>
+#include <sys/mman.h>
 
 #include "vk_alloc.h"
 #include "vk_log.h"
@@ -136,21 +137,22 @@ static void
 panvk_priv_bo_destroy(struct panvk_priv_bo *priv_bo)
 {
    struct panvk_device *dev = priv_bo->dev;
+   const uint64_t bo_size = priv_bo->alias_size
+                               ? priv_bo->alias_size
+                               : pan_kmod_bo_size(priv_bo->bo);
 
-   panvk_address_binding_report(dev, NULL, priv_bo->addr.dev,
-                                pan_kmod_bo_size(priv_bo->bo),
+   panvk_address_binding_report(dev, NULL, priv_bo->addr.dev, bo_size,
                                 VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
 
    if (dev->debug.decode_ctx) {
-      pandecode_inject_free(dev->debug.decode_ctx, priv_bo->addr.dev,
-                            pan_kmod_bo_size(priv_bo->bo));
+      pandecode_inject_free(dev->debug.decode_ctx, priv_bo->addr.dev, bo_size);
    }
 
    struct pan_kmod_vm_op op = {
       .type = PAN_KMOD_VM_OP_TYPE_UNMAP,
       .va = {
          .start = priv_bo->addr.dev,
-         .size = pan_kmod_bo_size(priv_bo->bo),
+         .size = bo_size,
       },
    };
    ASSERTED int ret =
@@ -163,6 +165,13 @@ panvk_priv_bo_destroy(struct panvk_priv_bo *priv_bo)
 
    if (priv_bo->addr.host) {
       ret = os_munmap(priv_bo->addr.host, pan_kmod_bo_size(priv_bo->bo));
+      assert(!ret);
+   }
+
+   /* A kbase MEM_ALIAS region is SAME_VA; munmap() tears it down before
+    * dropping the backing BO reference. */
+   if (priv_bo->alias_size) {
+      ret = munmap((void *)(uintptr_t)priv_bo->addr.dev, priv_bo->alias_size);
       assert(!ret);
    }
 

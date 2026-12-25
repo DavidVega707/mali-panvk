@@ -23,6 +23,9 @@ struct panvk_priv_bo {
       uint64_t dev;
       void *host;
    } addr;
+   /* When non-zero, addr.dev is a kbase SAME_VA MEM_ALIAS region of this size
+    * over bo (sparse device TLS), unmapped before putting bo. */
+   uint64_t alias_size;
 };
 
 VkResult panvk_priv_bo_create(struct panvk_device *dev, uint64_t size,

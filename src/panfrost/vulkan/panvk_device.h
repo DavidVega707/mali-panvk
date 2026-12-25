@@ -90,6 +90,8 @@ struct panvk_device {
       simple_mtx_t lock;
       struct panvk_priv_bo *bo;
       uint32_t thread_size;
+      uint64_t last_big_ns;
+      bool sparse_broken;
    } thread_stacks;
 
    /* v6/v7: the internal geometry shaders that draw triangles as lines ([0]) or points ([1]) for

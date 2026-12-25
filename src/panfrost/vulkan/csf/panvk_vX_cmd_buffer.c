@@ -36,11 +36,118 @@
 #include "pan_props.h"
 #include "pan_samples.h"
 
+#include <errno.h>
+#include <inttypes.h>
+#include <stdlib.h>
+#include <unistd.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
+
+#include "kmod/kbase_kmod.h"
 #include "util/bitscan.h"
+#include "util/os_time.h"
 #include "poly/geometry.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_format.h"
 #include "vk_synchronization.h"
+
+static uint64_t
+dev_tls_num_knob(const char *env_name, const char *prop_name, uint64_t def)
+{
+   const char *env = getenv(env_name);
+   if (env && env[0]) {
+      char *end = NULL;
+      unsigned long long val = strtoull(env, &end, 0);
+      if (end != env)
+         return val;
+   }
+#ifdef __ANDROID__
+   char prop[PROP_VALUE_MAX] = {0};
+   if (__system_property_get(prop_name, prop) > 0 && prop[0]) {
+      char *end = NULL;
+      unsigned long long val = strtoull(prop, &end, 0);
+      if (end != prop)
+         return val;
+   }
+#endif
+   return def;
+}
+
+static bool
+dev_tls_sparse_enabled(void)
+{
+   return dev_tls_num_knob("PANVK_TLS_SPARSE", "debug.panvk.tls_sparse", 0) != 0;
+}
+
+static uint64_t
+dev_tls_shrink_ns(void)
+{
+   const uint64_t ms =
+      dev_tls_num_knob("PANVK_TLS_SHRINK_MS", "debug.panvk.tls_shrink_ms", 0);
+   return ms > UINT64_MAX / 1000000ull ? UINT64_MAX : ms * 1000000ull;
+}
+
+static uint64_t
+dev_tls_page(void)
+{
+   const long p = sysconf(_SC_PAGESIZE);
+   return p > 0 ? (uint64_t)p : 4096;
+}
+
+static struct panvk_priv_bo *
+dev_tls_create(struct panvk_device *dev, const struct pan_kmod_dev_props *props,
+               uint32_t thread_size, uint32_t threads, uint32_t range,
+               uint64_t per_core, uint64_t span)
+{
+   const uint32_t flags =
+      panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_NO_MMAP);
+   const uint64_t present = props->shader_present;
+   const unsigned cores = util_bitcount64(present);
+   struct panvk_priv_bo *bo = NULL;
+
+   if (pan_kmod_kbase_is_csf(dev->kmod.dev) && dev_tls_sparse_enabled() &&
+       !dev->thread_stacks.sparse_broken && !dev->debug.decode_ctx &&
+       cores && cores < range && range <= 64 &&
+       !(per_core % dev_tls_page()) &&
+       !(flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED)) {
+      const uint64_t backing = per_core * cores;
+      if (panvk_priv_bo_create(dev, backing, flags,
+                               VK_SYSTEM_ALLOCATION_SCOPE_DEVICE,
+                               &bo) == VK_SUCCESS) {
+         int err = 0;
+         const uint64_t va = pan_kmod_kbase_bo_alias_cores(bo->bo, present,
+                                                           range, per_core,
+                                                           &err);
+         if (va) {
+            bo->addr.dev = va;
+            bo->alias_size = span;
+            mesa_logi("panvk: device TLS %" PRIu32 " B/thread x %" PRIu32
+                      " threads x %" PRIu32 " core IDs (%u cores, mask 0x%"
+                      PRIx64 ") backed_B=%" PRIu64 " full_B=%" PRIu64
+                      " sparse=1",
+                      thread_size, threads, range, cores, present,
+                      (uint64_t)pan_kmod_bo_size(bo->bo), span);
+            return bo;
+         }
+         panvk_priv_bo_unref(bo);
+         bo = NULL;
+         if (err != ENOMEM && err != ENOSPC)
+            dev->thread_stacks.sparse_broken = true;
+      }
+   }
+
+   if (panvk_priv_bo_create(dev, span, flags, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE,
+                            &bo) != VK_SUCCESS)
+      return NULL;
+
+   mesa_logi("panvk: device TLS %" PRIu32 " B/thread x %" PRIu32 " threads x %"
+             PRIu32 " core IDs (%u cores, mask 0x%" PRIx64 ") backed_B=%"
+             PRIu64 " full_B=%" PRIu64 " sparse=0",
+             thread_size, threads, range, cores, present,
+             (uint64_t)pan_kmod_bo_size(bo->bo), span);
+   return bo;
+}
 
 /* A reference on the device's thread stacks, replaced by larger ones first if a thread needs more
  * than they give it. *thread_size comes back as the size every job using them has to declare. */
@@ -50,23 +157,41 @@ get_thread_stacks(struct panvk_device *dev, uint32_t *thread_size)
    const struct pan_kmod_dev_props *props =
       &to_panvk_physical_device(dev->vk.physical)->kmod.dev->props;
    const uint32_t needed = 16u << pan_get_stack_shift(*thread_size);
+   const uint32_t threads = pan_query_thread_tls_alloc(props);
+   const uint32_t range = pan_query_core_id_range(props);
    struct panvk_priv_bo *stacks = NULL;
+
+   if (!threads || !range || needed > UINT64_MAX / threads)
+      return NULL;
+   const uint64_t per_core = (uint64_t)needed * threads;
+   if (per_core > UINT64_MAX / range)
+      return NULL;
+   const uint64_t span = per_core * range;
+
+   const uint64_t shrink_ns = dev_tls_shrink_ns();
+   const uint64_t now = shrink_ns ? os_time_get_nano() : 0;
 
    simple_mtx_lock(&dev->thread_stacks.lock);
 
-   if (dev->thread_stacks.thread_size < needed) {
-      const unsigned size =
-         pan_get_total_stack_size(needed, pan_query_thread_tls_alloc(props),
-                                  pan_query_core_id_range(props));
-      struct panvk_priv_bo *larger;
+   bool replace = dev->thread_stacks.thread_size < needed;
+   if (!replace && dev->thread_stacks.bo && shrink_ns) {
+      if (needed > dev->thread_stacks.thread_size / 2 ||
+          !dev->thread_stacks.last_big_ns) {
+         dev->thread_stacks.last_big_ns = now;
+      } else if (needed <= dev->thread_stacks.thread_size / 4 &&
+                 now - dev->thread_stacks.last_big_ns > shrink_ns) {
+         replace = true;
+      }
+   }
 
-      if (panvk_priv_bo_create(
-             dev, size,
-             panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_NO_MMAP),
-             VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &larger) == VK_SUCCESS) {
+   if (replace) {
+      struct panvk_priv_bo *next =
+         dev_tls_create(dev, props, needed, threads, range, per_core, span);
+      if (next) {
          panvk_priv_bo_unref(dev->thread_stacks.bo);
-         dev->thread_stacks.bo = larger;
+         dev->thread_stacks.bo = next;
          dev->thread_stacks.thread_size = needed;
+         dev->thread_stacks.last_big_ns = now;
       }
    }
 
