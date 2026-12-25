@@ -31,6 +31,8 @@
 #include "pan_props.h"
 #include "pan_shader.h"
 
+#include "util/u_debug.h"
+
 #include <vulkan/vulkan_core.h>
 
 void panvk_per_arch(cmd_signal_barrier)(
@@ -424,6 +426,21 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
    }
 
    struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
+
+   /* Workaround: WLS dispatches must not overlap with any prior dispatch on
+    * some Valhall GPUs (causes TRANSLATION_FAULT if hardware WLS instance
+    * state is corrupted). Disabled by default on Mali-G720 because draining
+    * all iteration scoreboards regresses compute performance; opt in via
+    * PANVK_WLS_DRAIN=1. */
+   if (cs->info.wls_size) {
+      static int wls_drain = -1;
+      if (unlikely(wls_drain < 0))
+         wls_drain = debug_get_bool_option("PANVK_WLS_DRAIN", false) ? 1 : 0;
+      if (unlikely(wls_drain)) {
+         struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+         cs_wait_slots(b, dev->csf.sb.all_iters_mask);
+      }
+   }
 
    /* Copy the global TLS pointer and size to the per-job TSD. */
    if (cs->info.tls_size) {

@@ -772,8 +772,8 @@ build_va_gradient_desc(nir_builder *b, nir_def *tex_h,
       .wide_indices = tex_h->num_components > 1,
       .derivative_enable = true,
       .force_delta_enable = false,
-      .lod_clamp_disable = true,
-      .lod_bias_disable = true,
+      .lod_clamp_disable = false,
+      .lod_bias_disable = false,
    };
 
    nir_def *sr[6] = {};

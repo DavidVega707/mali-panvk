@@ -309,6 +309,8 @@ nir_opt_non_uniform_access_instr(nir_builder *b, nir_instr *instr, UNUSED void *
             handle_src = 1;
          return opt_non_uniform_access_intrin(intrin, handle_src);
       }
+      if (intrin->intrinsic == nir_intrinsic_get_ssbo_size)
+         return opt_non_uniform_access_intrin(intrin, 0);
       break;
    }
 

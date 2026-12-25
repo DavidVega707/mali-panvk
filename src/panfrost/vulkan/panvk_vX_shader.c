@@ -338,6 +338,7 @@ mark_all_access_non_uniform(nir_builder *b, nir_instr *instr, void *data)
       case nir_intrinsic_store_ssbo:
       case nir_intrinsic_ssbo_atomic:
       case nir_intrinsic_ssbo_atomic_swap:
+      case nir_intrinsic_get_ssbo_size:
       case nir_intrinsic_image_load:
       case nir_intrinsic_image_sparse_load:
       case nir_intrinsic_image_store:

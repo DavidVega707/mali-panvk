@@ -695,6 +695,22 @@ valhall_can_merge_workgroups(nir_shader *nir)
    if (nir->info.shared_size != 0)
       return false;
 
+   /* shared_size is still 0 before the shared variables got their addresses,
+    * and a shader can use shared memory without a barrier. */
+   nir_foreach_variable_with_modes(var, nir, nir_var_mem_shared)
+      return false;
+
+   if (nir->info.stage == MESA_SHADER_COMPUTE) {
+      /* Will be lowered to code that uses load_subgroup_invocation. */
+      if (nir->info.cs.has_cooperative_matrix)
+         return false;
+   }
+
+   /* Texture instructions with implicit derivatives compare the four threads
+    * of a quad. It is not known if merging keeps a quad together. */
+   if (nir->info.derivative_group != DERIVATIVE_GROUP_NONE)
+      return false;
+
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -726,6 +742,14 @@ valhall_can_merge_workgroups(nir_shader *nir)
              * because they do not perform any communication with other
              * subgroup threads. */
             if (intrin->intrinsic == nir_intrinsic_load_subgroup_invocation)
+               return false;
+
+            /* The masks are made from load_subgroup_invocation later. */
+            if (intrin->intrinsic == nir_intrinsic_load_subgroup_eq_mask ||
+                intrin->intrinsic == nir_intrinsic_load_subgroup_ge_mask ||
+                intrin->intrinsic == nir_intrinsic_load_subgroup_gt_mask ||
+                intrin->intrinsic == nir_intrinsic_load_subgroup_le_mask ||
+                intrin->intrinsic == nir_intrinsic_load_subgroup_lt_mask)
                return false;
          }
       }
