@@ -966,13 +966,18 @@ cs_flush_load_to(struct cs_builder *b, struct cs_index to, uint16_t mask)
    unsigned count = util_last_bit(mask);
    unsigned reg = cs_to_reg_tuple(to, count);
 
-   for (unsigned i = reg; i < reg + count; i++) {
-      if ((mask & BITFIELD_BIT(i - reg)) &&
-          BITSET_TEST(ls_tracker->pending_loads, i)) {
-         cs_wait_slots(b, BITFIELD_BIT(b->conf.ls_sb_slot));
-         break;
-      }
-   }
+   /* This runs for every register an instruction reads or writes. The mask has
+    * 16 bits, so it touches two words at most. */
+   STATIC_ASSERT(BITSET_WORDBITS == 32);
+   const unsigned word = BITSET_BITWORD(reg);
+   uint64_t pending = ls_tracker->pending_loads[word];
+
+   if (word + 1 < ARRAY_SIZE(ls_tracker->pending_loads))
+      pending |= (uint64_t)ls_tracker->pending_loads[word + 1]
+                 << BITSET_WORDBITS;
+
+   if (unlikely((pending >> (reg % BITSET_WORDBITS)) & mask))
+      cs_wait_slots(b, BITFIELD_BIT(b->conf.ls_sb_slot));
 }
 
 static inline void

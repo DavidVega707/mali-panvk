@@ -420,10 +420,14 @@ prepare_vs_driver_set(struct panvk_cmd_buffer *cmdbuf, uint32_t repeat_count)
    return VK_SUCCESS;
 }
 
-/* Only valid to call after prepare_vi() */
+/* Whether the VS driver set (vertex attributes and buffers, dynamic buffers)
+ * has to be written again. Only valid to call after prepare_vi() */
 static bool
-vs_desc_dirty(struct panvk_cmd_buffer *cmdbuf)
+vs_driver_set_dirty(struct panvk_cmd_buffer *cmdbuf)
 {
+   const struct panvk_shader_desc_info *vs_desc_info =
+      &cmdbuf->state.gfx.vs.shader->desc_info;
+
    /* If any of the attributes change on base instance and the base instance
     * has changed, we need to re-emit regardless of what API state is dirty.
     * prepare_draw() ensures that BASE_INSTANCE is always dirty for indirect
@@ -437,6 +441,15 @@ vs_desc_dirty(struct panvk_cmd_buffer *cmdbuf)
           dyn_gfx_state_dirty(cmdbuf, VI_BINDINGS_VALID) ||
           dyn_gfx_state_dirty(cmdbuf, VI_BINDING_STRIDES) ||
           gfx_state_dirty(cmdbuf, VB) || gfx_state_dirty(cmdbuf, VS) ||
+          (vs_desc_info->dyn_bufs.count &&
+           gfx_state_dirty(cmdbuf, DESC_STATE));
+}
+
+/* Only valid to call after prepare_vi() */
+static bool
+vs_desc_dirty(struct panvk_cmd_buffer *cmdbuf)
+{
+   return vs_driver_set_dirty(cmdbuf) ||
           gfx_state_dirty(cmdbuf, DESC_STATE);
 }
 
@@ -448,6 +461,11 @@ prepare_vs_desc(struct panvk_cmd_buffer *cmdbuf,
 
    if (!vs_desc_dirty(cmdbuf))
       return VK_SUCCESS;
+
+   /* Games bind descriptor sets much more often than vertex buffers. Keep the
+    * driver set then, only the resource table that points to the sets changes.
+    */
+   const bool new_driver_set = vs_driver_set_dirty(cmdbuf);
 
    cmdbuf->state.gfx.vs.desc_repeat_count = 0;
    if (draw->indirect.buffer_dev_addr) {
@@ -462,7 +480,12 @@ prepare_vs_desc(struct panvk_cmd_buffer *cmdbuf,
    const uint32_t repeat_count =
       MAX2(cmdbuf->state.gfx.vs.desc_repeat_count, 1);
 
-   VkResult result = prepare_vs_driver_set(cmdbuf, repeat_count);
+   /* More than one copy means that BASE_INSTANCE is dirty. */
+   assert(new_driver_set || repeat_count == 1);
+
+   VkResult result = VK_SUCCESS;
+   if (new_driver_set)
+      result = prepare_vs_driver_set(cmdbuf, repeat_count);
    if (result != VK_SUCCESS)
       return result;
 
@@ -599,11 +622,23 @@ prepare_fs_driver_set(struct panvk_cmd_buffer *cmdbuf,
    return VK_SUCCESS;
 }
 
+/* Whether the FS driver set (varyings, dynamic buffers) has to be written
+ * again.
+ */
+static bool
+fs_driver_set_dirty(struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct panvk_shader *fs = get_draw_fs(cmdbuf);
+
+   return fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, VS) ||
+          (fs && fs->desc_info.dyn_bufs.count &&
+           gfx_state_dirty(cmdbuf, DESC_STATE));
+}
+
 static bool
 fs_desc_dirty(struct panvk_cmd_buffer *cmdbuf)
 {
-   return fs_user_dirty(cmdbuf) ||
-          gfx_state_dirty(cmdbuf, VS) ||
+   return fs_driver_set_dirty(cmdbuf) ||
           gfx_state_dirty(cmdbuf, DESC_STATE);
 }
 
@@ -624,7 +659,9 @@ prepare_fs_desc(struct panvk_cmd_buffer *cmdbuf)
    const struct panvk_descriptor_state *desc_state =
       &cmdbuf->state.gfx.desc_state;
 
-   VkResult result = prepare_fs_driver_set(cmdbuf, fs);
+   VkResult result = VK_SUCCESS;
+   if (fs_driver_set_dirty(cmdbuf))
+      result = prepare_fs_driver_set(cmdbuf, fs);
    if (result != VK_SUCCESS)
       return result;
 
@@ -6272,37 +6309,48 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
                               MAX_LAYERS_PER_TILER_DESC);
    }
 
-   /* Update the Tiler OOM context */
-   setup_tiler_oom_ctx(cmdbuf, fbd_tag);
-
-   /* Enable the oom handler before waiting for the vertex/tiler work.
-    * At this point, the tiler oom context has been set up with the correct
-    * state for this renderpass, so it's safe to enable. */
+   /* A pass without tiling, such as one that only clears, cannot run out of
+    * tiler memory, so it needs neither the OOM context nor the handler. The
+    * handler is only on around the wait below, so it is off here, and the next
+    * pass with tiling writes its own context before it switches it on. */
    struct cs_index addr_reg = cs_scratch_reg64(b, 0);
    struct cs_index length_reg = cs_scratch_reg32(b, 2);
-   uint32_t handler_idx = get_tiler_oom_handler_idx(has_zs_ext, rt_count);
-   uint64_t handler_addr = dev->tiler_oom.handlers_bo->addr.dev +
-                           handler_idx * dev->tiler_oom.handler_stride;
-   cs_move64_to(b, addr_reg, handler_addr);
-   cs_move32_to(b, length_reg, dev->tiler_oom.handler_stride);
-   cs_set_exception_handler(b, MALI_CS_EXCEPTION_TYPE_TILER_OOM, addr_reg,
-                            length_reg);
 
-   /* Wait for the tiling to be done before submitting the fragment job. */
+   if (needs_tiling) {
+      /* Update the Tiler OOM context */
+      setup_tiler_oom_ctx(cmdbuf, fbd_tag);
+
+      /* Enable the oom handler before waiting for the vertex/tiler work.
+       * At this point, the tiler oom context has been set up with the correct
+       * state for this renderpass, so it's safe to enable. */
+      uint32_t handler_idx = get_tiler_oom_handler_idx(has_zs_ext, rt_count);
+      uint64_t handler_addr = dev->tiler_oom.handlers_bo->addr.dev +
+                              handler_idx * dev->tiler_oom.handler_stride;
+      cs_move64_to(b, addr_reg, handler_addr);
+      cs_move32_to(b, length_reg, dev->tiler_oom.handler_stride);
+      cs_set_exception_handler(b, MALI_CS_EXCEPTION_TYPE_TILER_OOM, addr_reg,
+                               length_reg);
+   }
+
+   /* Wait for the tiling to be done before submitting the fragment job. Also
+    * without tiling: add_execution_dependency() leaves out waits for the
+    * vertex/tiler subqueue because this one is always there. */
    wait_finish_tiling(cmdbuf);
 
-   /* Disable the oom handler once the vertex/tiler work has finished.
-    * We need to disable the handler at this point as the vertex/tiler subqueue
-    * might continue on to the next renderpass and hit an out-of-memory
-    * exception prior to the fragment subqueue setting up the tiler oom context
-    * for the next renderpass.
-    * By disabling the handler here, any exception will be left pending until a
-    * new hander is registered, at which point the correct state has been set
-    * up. */
-   cs_move64_to(b, addr_reg, 0);
-   cs_move32_to(b, length_reg, 0);
-   cs_set_exception_handler(b, MALI_CS_EXCEPTION_TYPE_TILER_OOM, addr_reg,
-                            length_reg);
+   if (needs_tiling) {
+      /* Disable the oom handler once the vertex/tiler work has finished.
+       * We need to disable the handler at this point as the vertex/tiler
+       * subqueue might continue on to the next renderpass and hit an
+       * out-of-memory exception prior to the fragment subqueue setting up the
+       * tiler oom context for the next renderpass.
+       * By disabling the handler here, any exception will be left pending
+       * until a new hander is registered, at which point the correct state has
+       * been set up. */
+      cs_move64_to(b, addr_reg, 0);
+      cs_move32_to(b, length_reg, 0);
+      cs_set_exception_handler(b, MALI_CS_EXCEPTION_TYPE_TILER_OOM, addr_reg,
+                               length_reg);
+   }
 
    /* Applications tend to forget to describe subpass dependencies, especially
     * when it comes to write -> read dependencies on attachments. The
@@ -6311,6 +6359,7 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
     * v13+. We don't do that in panvk, but we provide a debug flag to help
     * identify those issues. */
    if (PANVK_DEBUG(IMPLICIT_OTHERS_INV)) {
+      cs_move32_to(b, length_reg, 0);
       cs_flush_caches(b, MALI_CS_FLUSH_MODE_NONE, MALI_CS_FLUSH_MODE_NONE,
                       MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, length_reg,
                       cs_defer(0x0, SB_ID(IMM_FLUSH)));

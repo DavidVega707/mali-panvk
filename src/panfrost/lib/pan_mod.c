@@ -242,6 +242,27 @@ pan_mod_afbc_test_props(const struct pan_kmod_dev_props *dprops,
       if (iprops->extent_px.width < tile_extent_px.width / 2 ||
           iprops->extent_px.height < tile_extent_px.height / 2)
          return PAN_MOD_NOT_OPTIMAL;
+
+      /* Every mip level takes whole tiles, 68 KiB for 32-bit formats. The
+       * small levels of a mip chain can need more than the rest, so leave
+       * them to the mode without tiles if this wastes more than a tenth. */
+      if (iprops->nr_slices > 1) {
+         uint64_t tiled_px = 0, plain_px = 0;
+
+         for (unsigned l = 0; l < iprops->nr_slices; l++) {
+            const uint64_t w = u_minify(iprops->extent_px.width, l);
+            const uint64_t h = u_minify(iprops->extent_px.height, l);
+            const uint64_t d = u_minify(iprops->extent_px.depth, l);
+
+            tiled_px += ALIGN_POT(w, tile_extent_px.width) *
+                        ALIGN_POT(h, tile_extent_px.height) * d;
+            plain_px += ALIGN_POT(w, superblock_extent_px.width) *
+                        ALIGN_POT(h, superblock_extent_px.height) * d;
+         }
+
+         if (tiled_px > plain_px + plain_px / 10)
+            return PAN_MOD_NOT_OPTIMAL;
+      }
    } else {
       /* For images thinner than a superblock, fall through to U-interleaved. */
       if (iprops->extent_px.width < superblock_extent_px.width ||
@@ -714,6 +735,28 @@ pan_mod_interleaved_64k_init_slice_layout(
 
    slayout->offset_B = layout_constraints ? layout_constraints->offset_B : 0;
    slayout->size_B = mip_extent_tiles.depth * surf_stride_B;
+
+   /* A level that fits in one tile only uses the start of it: the tile is
+    * made of 16x16 blocks stored row by row.  Let the next level start after
+    * the last block in use.  Otherwise every small level of a mip chain takes
+    * 64 KiB. */
+   if (!use_explicit_layout && !props->sparse && mip_extent_tiles.width == 1 &&
+       mip_extent_tiles.height == 1 && mip_extent_tiles.depth == 1 &&
+       props->nr_samples <= 1) {
+      const unsigned blocks_per_row = tile_extent_el.width / 16;
+      const unsigned blocks_x = DIV_ROUND_UP(
+         DIV_ROUND_UP(mip_extent_px.width,
+                      util_format_get_blockwidth(props->format)), 16);
+      const unsigned blocks_y = DIV_ROUND_UP(
+         DIV_ROUND_UP(mip_extent_px.height,
+                      util_format_get_blockheight(props->format)), 16);
+      const unsigned block_size_B =
+         16 * 16 * util_format_get_blocksize(props->format);
+
+      slayout->used_B =
+         ((blocks_y - 1) * blocks_per_row + blocks_x) * (uint64_t)block_size_B;
+      assert(slayout->used_B <= tile_size_B);
+   }
    slayout->tiled_or_linear.row_stride_B = row_stride_B;
    slayout->tiled_or_linear.surface_stride_B = surf_stride_B;
 

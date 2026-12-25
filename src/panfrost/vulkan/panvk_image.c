@@ -268,6 +268,9 @@ panvk_image_can_use_mod(struct panvk_image *image,
       .array_size = image->vk.array_layers,
       .nr_samples = image->vk.samples,
       .nr_slices = image->vk.mip_levels,
+      .sparse = (image->vk.create_flags &
+                 (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                  VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)) != 0,
    };
 
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
@@ -405,6 +408,9 @@ get_pan_image_props(const struct vk_image *image, enum pipe_format pfmt,
       .nr_samples = image->samples,
       .nr_slices = image->mip_levels,
       .crc = plane == 0 && has_crc,
+      .sparse = (image->create_flags &
+                 (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                  VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)) != 0,
    };
 }
 
