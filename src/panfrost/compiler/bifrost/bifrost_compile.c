@@ -4413,6 +4413,13 @@ bi_compile_variant_nir(nir_shader *nir,
       va_lower_isel(ctx);
       va_optimize(ctx);
 
+      if (ctx->inputs->fau.promote_immediates) {
+         bi_foreach_instr_global(ctx, I) {
+            if (I->op != BI_OPCODE_PHI)
+               va_pair_constants(ctx, I);
+         }
+      }
+
       /* Count how often a specific constant appears. */
       struct hash_table_u64 *const_hist = _mesa_hash_table_u64_create(ctx);
       bi_foreach_instr_global_safe(ctx, I) {

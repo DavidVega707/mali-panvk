@@ -379,6 +379,92 @@ va_lower_two_constants(bi_context *ctx, bi_instr *I)
    }
 }
 
+/*
+ * Pre-pass version of two-constant pairing (runs before const_hist counting so
+ * paired constants like UBO offset + buffer handle do not get pushed separately
+ * or starve each other). Leaves half of PAN_MAX_PUSH available for standalone
+ * constants, strictly respects fau->reserved alignment, rejects instructions
+ * that already own an FAU slot (including LUT immediates / special values),
+ * and skips 64-bit / non-32-bit / swizzled / abs operands.
+ */
+void
+va_pair_constants(bi_context *ctx, bi_instr *I)
+{
+   struct pan_fau_layout *fau = ctx->info.fau;
+   const bool is_signed = valhall_opcodes[I->op].is_signed;
+   unsigned srcs[3], nr = 0;
+   uint32_t vals[2];
+   unsigned nr_vals = 0;
+
+   bi_foreach_src(I, s) {
+      bi_index src = I->src[s];
+
+      if (src.type == BI_INDEX_FAU)
+         return;
+      if (src.type != BI_INDEX_CONSTANT ||
+          s < valhall_opcodes[I->op].nr_staging_srcs)
+         continue;
+
+      const struct va_src_info info = va_src_info(I->op, s);
+      if (info.size != VA_SIZE_32 || src.swizzle != BI_SWIZZLE_H01 || src.abs)
+         return;
+
+      const uint32_t value = va_resolve_swizzles(ctx, I, s);
+
+      /* A LUT immediate occupies the single 64-bit FAU slot as well. */
+      if (!bi_is_null(va_lookup_constant(value, info, is_signed)))
+         return;
+
+      if (!(nr_vals == 1 && vals[0] == value) &&
+          !(nr_vals == 2 && (vals[0] == value || vals[1] == value))) {
+         if (nr_vals == 2)
+            return;
+         vals[nr_vals++] = value;
+      }
+      if (nr == ARRAY_SIZE(srcs))
+         return;
+      srcs[nr++] = s;
+   }
+
+   if (nr_vals != 2)
+      return;
+
+   int idx = -1;
+   for (unsigned i = ALIGN_POT(fau->reserved, 2); i + 1 < fau->count; i += 2) {
+      if (!BITSET_TEST(fau->is_const, i) || !BITSET_TEST(fau->is_const, i + 1))
+         continue;
+      const uint32_t lo = fau->words[i].constant, hi = fau->words[i + 1].constant;
+      if ((lo == vals[0] && hi == vals[1]) || (lo == vals[1] && hi == vals[0])) {
+         idx = i;
+         break;
+      }
+   }
+
+   if (idx < 0) {
+      const unsigned align = fau->count & 1;
+
+      /* Leave room for constants that are used alone */
+      if (pan_fau_available(fau) < 2 + align + PAN_MAX_PUSH / 2)
+         return;
+
+      if (align)
+         pan_fau_emit_const(fau, vals[0]);
+
+      idx = pan_fau_emit_const(fau, vals[0]);
+      pan_fau_emit_const(fau, vals[1]);
+   }
+
+   for (unsigned i = 0; i < nr; ++i) {
+      const unsigned s = srcs[i];
+      const uint32_t value = va_resolve_swizzles(ctx, I, s);
+      const bool hi = fau->words[idx + 1].constant == value &&
+                      fau->words[idx].constant != value;
+      bi_index cons = bi_fau((enum bir_fau)(BIR_FAU_UNIFORM | (idx >> 1)), hi);
+      cons.neg = I->src[s].neg;
+      I->src[s] = cons;
+   }
+}
+
 void
 va_lower_constants(bi_context *ctx, bi_instr *I, struct hash_table_u64 *counts, uint32_t min_fau_count)
 {

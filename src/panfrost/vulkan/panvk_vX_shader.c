@@ -1185,6 +1185,16 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
             nir_address_format_32bit_offset);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
+   /* nir_lower_explicit_io keeps a buffer's index and the offset into it in
+    * one vector, and divergence is per vector: with an offset that differs
+    * per invocation, the non-uniform lowering below would put a loop around
+    * the access although every invocation uses the same buffer. Copy
+    * propagation separates the two. The folding is for the back end, which
+    * merges neighbouring loads only when their constant offsets are
+    * literals (nir_opt_load_store_vectorize).
+    * Run before nir_lower_robust_access so software bounds checks stay intact. */
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
 
    /* nir_lower_ssbo lowers SSBO writes to unbounded store_global, so the
     * descriptor-level bounds check Mali HW does for native buffer
@@ -1248,6 +1258,8 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
 
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
                nir_address_format_32bit_offset);
+      /* Literal offsets, as for the buffers above. */
+      NIR_PASS(_, nir, nir_opt_constant_folding);
    }
 
    if (nir->info.zero_initialize_shared_memory && nir->info.shared_size > 0) {

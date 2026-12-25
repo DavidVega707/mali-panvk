@@ -10,6 +10,11 @@
 #include "nodearray.h"
 #include "valhall.h"
 
+struct lcra_copy {
+   unsigned node;
+   signed offset;
+};
+
 struct lcra_state {
    unsigned node_count;
    uint64_t *affinity;
@@ -26,8 +31,19 @@ struct lcra_state {
     */
    nodearray *linear;
 
+   /* Snapshot of forced / pre-coalesced registers taken before solving, so
+    * retries always restore ABI-pinned and pre-coalesced constraints. */
+   unsigned *forced;
+
    /* Before solving, forced registers; after solving, solutions. */
    unsigned *solutions;
+
+   /** Order to solve the nodes in, or NULL to solve them by index */
+   unsigned *order;
+
+   /** Copies between nodes for copy-aware register selection, or NULL */
+   struct lcra_copy *copies;
+   unsigned *copy_start;
 
    /** Node which caused register allocation to fail */
    unsigned spill_node;
@@ -47,10 +63,12 @@ lcra_alloc_equations(unsigned node_count)
    l->node_count = node_count;
 
    l->linear = calloc(sizeof(l->linear[0]), node_count);
+   l->forced = calloc(sizeof(l->forced[0]), node_count);
    l->solutions = calloc(sizeof(l->solutions[0]), node_count);
    l->affinity = calloc(sizeof(l->affinity[0]), node_count);
 
    memset(l->solutions, ~0, sizeof(l->solutions[0]) * node_count);
+   memset(l->forced, ~0, sizeof(l->forced[0]) * node_count);
 
    return l;
 }
@@ -63,7 +81,11 @@ lcra_free(struct lcra_state *l)
 
    free(l->linear);
    free(l->affinity);
+   free(l->forced);
    free(l->solutions);
+   free(l->order);
+   free(l->copies);
+   free(l->copy_start);
    free(l);
 }
 
@@ -141,34 +163,88 @@ lcra_test_linear(struct lcra_state *l, unsigned *solutions, unsigned i)
    return true;
 }
 
+/* Try copy-preferred registers first (highest savings first), then fall back
+ * to lowest allowed register. Avoids testing all 64 registers unnecessarily. */
+static bool
+lcra_pick_and_place(struct lcra_state *l, unsigned step)
+{
+   const uint64_t affinity = l->affinity[step];
+   uint64_t tried = 0;
+
+   if (l->copies) {
+      uint8_t saved[64] = {0};
+      uint64_t candidates = 0;
+
+      for (unsigned c = l->copy_start[step]; c < l->copy_start[step + 1]; ++c) {
+         const unsigned other = l->solutions[l->copies[c].node];
+         if (other == ~0u)
+            continue;
+
+         const signed reg = (signed)other + l->copies[c].offset;
+         if (reg < 0 || reg >= 64 || !(affinity & BITFIELD64_BIT(reg)))
+            continue;
+
+         if (saved[reg] < UINT8_MAX)
+            saved[reg]++;
+         candidates |= BITFIELD64_BIT(reg);
+      }
+
+      while (candidates) {
+         unsigned best_reg = ~0u;
+         unsigned best_saved = 0;
+         u_foreach_bit64(r, candidates) {
+            if (saved[r] > best_saved) {
+               best_saved = saved[r];
+               best_reg = r;
+            }
+         }
+         candidates &= ~BITFIELD64_BIT(best_reg);
+         tried |= BITFIELD64_BIT(best_reg);
+
+         l->solutions[step] = best_reg;
+         if (lcra_test_linear(l, l->solutions, step))
+            return true;
+      }
+   }
+
+   u_foreach_bit64(r, affinity & ~tried) {
+      l->solutions[step] = r;
+
+      if (lcra_test_linear(l, l->solutions, step))
+         return true;
+   }
+
+   l->solutions[step] = ~0u;
+   return false;
+}
+
 static bool
 lcra_solve(struct lcra_state *l)
 {
-   for (unsigned step = 0; step < l->node_count; ++step) {
+   for (unsigned n = 0; n < l->node_count; ++n) {
+      const unsigned step = l->order ? l->order[n] : n;
+
       if (l->solutions[step] != ~0)
          continue;
       if (l->affinity[step] == 0)
          continue;
 
-      bool succ = false;
-
-      u_foreach_bit64(r, l->affinity[step]) {
-         l->solutions[step] = r;
-
-         if (lcra_test_linear(l, l->solutions, step)) {
-            succ = true;
-            break;
-         }
-      }
-
-      /* Out of registers - prepare to spill */
-      if (!succ) {
+      if (!lcra_pick_and_place(l, step)) {
+         /* Out of registers - prepare to spill */
          l->spill_node = step;
          return false;
       }
    }
 
    return true;
+}
+
+static bool
+lcra_solve_from_forced(struct lcra_state *l)
+{
+   if (l->node_count)
+      memcpy(l->solutions, l->forced, sizeof(l->solutions[0]) * l->node_count);
+   return lcra_solve(l);
 }
 
 /* Register spilling is implemented with a cost-benefit system. Costs are set
@@ -812,7 +888,146 @@ bi_allocate_registers(bi_context *ctx, bool *success, bool full_regs)
       }
    }
 
-   *success = lcra_solve(l);
+   /* Snapshot forced/preloaded ABI registers (and pre-coalesced reg moves)
+    * after bi_compute_interference() has also applied Capa 1's sample_id
+    * protection on l->affinity, so retries always preserve them. */
+   if (l->node_count)
+      memcpy(l->forced, l->solutions, sizeof(l->forced[0]) * l->node_count);
+
+   *success = false;
+   return l;
+}
+
+static bool
+bi_is_node_copy(const bi_instr *I, unsigned node_count)
+{
+   return I->op == BI_OPCODE_MOV_I32 && bi_is_ssa(I->dest[0]) &&
+          bi_is_ssa(I->src[0]) && !I->dest[0].memory && !I->src[0].memory &&
+          !I->src[0].abs && !I->src[0].neg &&
+          I->src[0].swizzle == BI_SWIZZLE_H01 &&
+          I->dest[0].value != I->src[0].value &&
+          I->dest[0].value < node_count && I->src[0].value < node_count;
+}
+
+/* Finds the copies between nodes, for lcra_pick_and_place(). */
+static void
+bi_lcra_find_copies(bi_context *ctx, struct lcra_state *l)
+{
+   const unsigned n = l->node_count;
+   if (!n)
+      return;
+
+   l->copy_start = calloc(n + 2, sizeof(*l->copy_start));
+
+   /* Count into [i + 2], so that filling moves the starts into place */
+   bi_foreach_instr_global(ctx, I) {
+      if (bi_is_node_copy(I, n)) {
+         l->copy_start[I->dest[0].value + 2]++;
+         l->copy_start[I->src[0].value + 2]++;
+      }
+   }
+
+   for (unsigned i = 2; i < n + 2; ++i)
+      l->copy_start[i] += l->copy_start[i - 1];
+
+   l->copies = malloc(sizeof(*l->copies) * MAX2(l->copy_start[n + 1], 1));
+
+   bi_foreach_instr_global(ctx, I) {
+      if (!bi_is_node_copy(I, n))
+         continue;
+
+      const bi_index d = I->dest[0], s = I->src[0];
+      const signed offset = (signed)s.offset - (signed)d.offset;
+
+      l->copies[l->copy_start[d.value + 1]++] =
+         (struct lcra_copy){.node = s.value, .offset = offset};
+      l->copies[l->copy_start[s.value + 1]++] =
+         (struct lcra_copy){.node = d.value, .offset = -offset};
+   }
+}
+
+static void
+bi_lcra_forget_copies(struct lcra_state *l)
+{
+   free(l->copies);
+   free(l->copy_start);
+   l->copies = NULL;
+   l->copy_start = NULL;
+}
+
+/* Bound reorder retries deterministically by shader size/blocks to stay well
+ * under BOTW/Eden's 40s compile watchdog. */
+static unsigned
+bi_max_lcra_reorders(const bi_context *ctx, const struct lcra_state *l)
+{
+   if (l->node_count > 1024 || ctx->num_blocks > 64)
+      return 0;
+   if (l->node_count > 512 || ctx->num_blocks > 32)
+      return 8;
+   if (l->node_count > 256)
+      return 16;
+   return 64;
+}
+
+/* First fit depends on the order of the nodes. Move the node that failed to
+ * the front and solve again, restoring forced/preloaded constraints every time. */
+static bool
+bi_solve_lcra_reorder(struct lcra_state *l, unsigned max_reorders)
+{
+   if (!max_reorders || !l->node_count)
+      return false;
+
+   bool success = false;
+   l->order = malloc(sizeof(*l->order) * l->node_count);
+   for (unsigned i = 0; i < l->node_count; ++i)
+      l->order[i] = i;
+
+   for (unsigned i = 0; i < max_reorders && !success; ++i) {
+      unsigned pos = 0;
+      while (pos < l->node_count && l->order[pos] != l->spill_node)
+         ++pos;
+
+      if (pos == 0 || pos >= l->node_count)
+         break;
+
+      memmove(l->order + 1, l->order, sizeof(*l->order) * pos);
+      l->order[0] = l->spill_node;
+
+      success = lcra_solve_from_forced(l);
+   }
+
+   free(l->order);
+   l->order = NULL;
+   return success;
+}
+
+static struct lcra_state *
+bi_allocate_registers_retry(bi_context *ctx, bool *success, bool full_regs,
+                            bool try_copies, bool try_reorder)
+{
+   struct lcra_state *l = bi_allocate_registers(ctx, success, full_regs);
+   const unsigned max_reorders =
+      try_reorder ? bi_max_lcra_reorders(ctx, l) : 0;
+   const bool allow_copies =
+      try_copies && l->node_count > 0 &&
+      l->node_count <= 2048 && ctx->num_blocks <= 128;
+
+   if (allow_copies)
+      bi_lcra_find_copies(ctx, l);
+
+   *success = lcra_solve_from_forced(l);
+   if (!*success && max_reorders)
+      *success = bi_solve_lcra_reorder(l, max_reorders);
+
+   /* Always fall back to plain first-fit (without copy bias) so copies never
+    * cost half occupancy or trigger unnecessary spills, and l->spill_node
+    * reflects the unbiased solve for the spiller. */
+   if (!*success && l->copies) {
+      bi_lcra_forget_copies(l);
+      *success = lcra_solve_from_forced(l);
+      if (!*success && max_reorders)
+         *success = bi_solve_lcra_reorder(l, max_reorders);
+   }
 
    return l;
 }
@@ -1734,6 +1949,9 @@ bi_register_allocate(bi_context *ctx)
    if (ctx->arch >= 9)
       va_lower_split_64bit(ctx);
 
+   unsigned min_regs = UINT_MAX;
+   bool have_min_regs = false;
+
    /* get estimate of register demand (must be done in SSA form)
     * and do a preliminary spill; this doesn't have to be perfect,
     * since register allocation can spill too, but RA is really slow
@@ -1775,8 +1993,18 @@ bi_register_allocate(bi_context *ctx)
             fprintf(stderr, "\nspill_registers=%d\n", spill_count);
             bi_print_shader(ctx, stderr);
          }
+      } else {
+         min_regs = register_demand;
+         have_min_regs = true;
       }
    }
+
+   /* Recompute SSA demand only for bounded shaders if SSA spilled or NOSSARA. */
+   if (!have_min_regs && ctx->ssa_alloc <= 1024 && ctx->num_blocks <= 64) {
+      bi_compute_liveness_ssa(ctx);
+      min_regs = bi_calc_register_demand(ctx);
+   }
+   const unsigned slack = 4;
 
    unsigned first_reg = bi_out_of_ssa(ctx);
    struct bi_ra_snapshot plain, coalesced;
@@ -1793,13 +2021,14 @@ bi_register_allocate(bi_context *ctx)
     * full register file.
     */
    if (ctx->arch >= 7) {
-      l = bi_allocate_registers(ctx, &success, false);
+      const bool retry_32 = min_regs <= 32 + slack;
+      l = bi_allocate_registers_retry(ctx, &success, false, true, retry_32);
 
       if (!success && coalesce) {
          lcra_free(l);
          bi_ra_restore(ctx, &plain);
          bi_ra_lower(ctx, first_reg);
-         l = bi_allocate_registers(ctx, &success, false);
+         l = bi_allocate_registers_retry(ctx, &success, false, true, retry_32);
       }
 
       if (success) {
@@ -1811,8 +2040,9 @@ bi_register_allocate(bi_context *ctx)
    }
 
    if (!success && coalesce) {
+      const bool retry_64 = min_regs <= BI_MAX_REGS + slack;
       bi_ra_restore(ctx, &coalesced);
-      l = bi_allocate_registers(ctx, &success, true);
+      l = bi_allocate_registers_retry(ctx, &success, true, true, retry_64);
 
       if (success) {
          ctx->info.work_reg_count = BI_MAX_REGS;
@@ -1830,7 +2060,9 @@ bi_register_allocate(bi_context *ctx)
 
    /* Otherwise, use the register file and spill until we succeed */
    while (!success && ((iter_count++) < max_iters)) {
-      l = bi_allocate_registers(ctx, &success, true);
+      const bool first_iter = (iter_count == 1);
+      const bool retry_64 = first_iter && (min_regs <= BI_MAX_REGS + slack);
+      l = bi_allocate_registers_retry(ctx, &success, true, first_iter, retry_64);
 
       if (success) {
          ctx->info.work_reg_count = BI_MAX_REGS;
