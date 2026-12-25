@@ -9,6 +9,7 @@
 #include "panvk_priv_bo.h"
 
 #include "kmod/pan_kmod.h"
+#include "kmod/kbase_kmod.h"
 
 void
 panvk_bo_pool_init_shared(struct panvk_bo_pool *bo_pool, uint64_t max_size)
@@ -127,7 +128,8 @@ panvk_bo_pool_give(struct panvk_bo_pool *bo_pool, struct list_head *bos)
 static struct panvk_priv_bo *
 panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
 {
-   size_t bo_sz = ALIGN_POT(MAX2(pool->base.slab_size, sz),
+   const size_t guard = pool->props.guard_bytes;
+   size_t bo_sz = ALIGN_POT(MAX2(pool->base.slab_size, sz + guard),
                             panvk_get_gpu_page_size(pool->dev));
    struct panvk_priv_bo *bo = NULL;
 
@@ -166,6 +168,17 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
 
    if (bo == NULL)
       return NULL;
+
+   pan_kmod_kbase_bo_set_tag(bo->bo, pool->props.label);
+
+   if (guard && bo->addr.host) {
+      const size_t actual_sz = pan_kmod_bo_size(bo->bo);
+      if (actual_sz > guard) {
+         memset((uint8_t *)bo->addr.host + actual_sz - guard, 0, guard);
+         if (pool->props.create_flags & PAN_KMOD_BO_FLAG_WB_MMAP)
+            panvk_priv_bo_flush(bo, actual_sz - guard, guard);
+      }
+   }
 
    if (pool->props.owns_bos) {
       if (pan_kmod_bo_size(bo->bo) == pool->base.slab_size)
@@ -219,8 +232,12 @@ panvk_pool_alloc_mem(struct panvk_pool *pool, struct panvk_pool_alloc_info info)
    struct panvk_priv_bo *bo = pool->transient_bo;
    unsigned offset = ALIGN_POT(pool->transient_offset, info.alignment);
 
-   /* If we don't fit, allocate a new backing */
-   if (unlikely(bo == NULL || offset + info.size > pan_kmod_bo_size(bo->bo))) {
+   /* If we don't fit (or info.size == 0 lands right on the end), allocate a new backing */
+   const size_t usable_sz =
+      bo ? pan_kmod_bo_size(bo->bo) - MIN2(pool->props.guard_bytes, pan_kmod_bo_size(bo->bo))
+         : 0;
+   if (unlikely(bo == NULL ||
+                (info.size == 0 ? offset >= usable_sz : offset + info.size > usable_sz))) {
       bo = panvk_pool_alloc_backing(pool, info.size);
       offset = 0;
    }

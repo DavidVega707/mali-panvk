@@ -4693,49 +4693,36 @@ bi_compile_variant(nir_shader *nir,
    ralloc_free(ctx);
 }
 
-/* Find all predecessors of b that are dominated by b. */
-static void
-find_all_dominated_predecessors(const bi_context *ctx, bi_block *b,
-                                BITSET_WORD *out, BITSET_WORD *dominators)
-{
-   assert(out);
-   assert(b);
-   assert(dominators);
-
-   BITSET_CLEAR_COUNT(out, 0, ctx->num_blocks);
-
-   /* If the CFG was one long chain, we would require |blocks|-1 iters to
-    * propagate the in_loop info all the way through.
-    */
-   for (uint32_t iter = 0; iter < ctx->num_blocks - 1; ++iter) {
-      bi_foreach_block(ctx, block) {
-         bi_foreach_successor(block, succ) {
-            if ((succ == b || BITSET_TEST(out, succ->index)) &&
-                BITSET_TEST(dominators, block->index)) {
-               BITSET_SET(out, block->index);
-               break;
-            }
-         }
-      }
-   }
-}
-
 void
 bi_find_loop_blocks(const bi_context *ctx, bi_block *header, BITSET_WORD *out)
 {
-   BITSET_WORD *dominators = BITSET_RZALLOC(NULL, ctx->num_blocks);
-   bi_foreach_block(ctx, b) {
-      if (bi_block_dominates(header, b)) {
-         BITSET_SET(dominators, b->index);
+   assert(header);
+   assert(out);
+
+   if (ctx->num_blocks == 0)
+      return;
+
+   BITSET_CLEAR_COUNT(out, 0, ctx->num_blocks);
+
+   /* Reverse DFS from the loop header over dominated predecessors. */
+   struct util_dynarray worklist;
+   util_dynarray_init(&worklist, NULL);
+
+   BITSET_SET(out, header->index);
+   util_dynarray_append(&worklist, header);
+
+   while (util_dynarray_contains(&worklist, bi_block *)) {
+      bi_block *cur = util_dynarray_pop(&worklist, bi_block *);
+      bi_foreach_predecessor(cur, pred) {
+         bi_block *p = *pred;
+         if (!BITSET_TEST(out, p->index) && bi_block_dominates(header, p)) {
+            BITSET_SET(out, p->index);
+            util_dynarray_append(&worklist, p);
+         }
       }
    }
 
-   find_all_dominated_predecessors(ctx, header, out, dominators);
-
-   /* The header is not a predecessor of itself, so add it separately. */
-   BITSET_SET(out, header->index);
-
-   ralloc_free(dominators);
+   util_dynarray_fini(&worklist);
 }
 
 static void

@@ -1334,6 +1334,10 @@ typedef struct {
    /* alignment needed for registers during register allocation */
    uint8_t *reg_alignment;
 
+   /* Reusable contiguous buffer for bi_compute_liveness_ra() live_in/live_out */
+   uint8_t *ra_live_slab;
+   size_t ra_live_slab_cap;
+
    /* Computed after RA */
    uint64_t spill_cost;
 

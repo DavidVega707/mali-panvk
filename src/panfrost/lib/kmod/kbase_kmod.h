@@ -116,15 +116,16 @@ void pan_kmod_kbase_sync_submit_csf(const uint32_t *handles, unsigned count, con
                                     uint64_t seq);
 /* Detaches any pending sync objects referencing group before group teardown. */
 void pan_kmod_kbase_sync_detach_group(const void *group);
-/* True when every handle is signaled or pending on a submission of group; *seq is the latest of
- * those (0 for none), which a submission on the group can wait for on the GPU. */
+/* True when every handle is signaled or pending on a submission of group; seqs[0..*nr_seqs-1]
+ * holds the deduplicated pending sequence numbers so the caller can wait on the per-queue max. */
 bool pan_kmod_kbase_sync_csf_wait_seq(const uint32_t *handles, unsigned count, const void *group,
-                                      uint64_t *seq);
+                                      uint64_t *seqs, unsigned max_seqs, unsigned *nr_seqs);
 
 /* Maps the whole BO count times back to back (MEM_ALIAS) at a VA aligned to align, which is
  * both its GPU and CPU address (CPU read-only). 0 on failure. */
 uint64_t pan_kmod_kbase_bo_map_repeated(struct pan_kmod_bo *bo, unsigned count, uint64_t align);
 void pan_kmod_kbase_unmap_repeated(struct pan_kmod_bo *bo, uint64_t va, unsigned count);
+void pan_kmod_kbase_bo_set_tag(struct pan_kmod_bo *bo, const char *tag);
 
 /* ---- CSF (Valhall 2nd gen and later: command stream frontend, kbase UAPI 1.x) -------------- */
 
@@ -195,7 +196,8 @@ struct pan_kmod_kbase_cs_call {
  * if nothing was submitted (done has not run then). */
 uint64_t pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *group,
                                    const struct pan_kmod_kbase_cs_call *calls, unsigned nr_calls,
-                                   uint32_t signal_queue_mask, uint64_t wait_seq,
+                                   uint32_t signal_queue_mask,
+                                   const uint64_t *wait_seqs, unsigned nr_wait_seqs,
                                    const uint32_t *prior_waits,
                                    const uint32_t *signal_handles, unsigned nr_signals,
                                    pan_kmod_kbase_done_cb done, void *data);

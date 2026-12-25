@@ -42,6 +42,8 @@ bi_compute_liveness_ssa(bi_context *ctx)
       bi_worklist_push_head(&worklist, block);
    }
 
+   BITSET_WORD *live = words ? malloc(words * sizeof(BITSET_WORD)) : NULL;
+
    /* Iterate the work list */
    while (!u_worklist_is_empty(&worklist)) {
       /* Pop in reverse order since liveness is a backwards pass */
@@ -71,7 +73,6 @@ bi_compute_liveness_ssa(bi_context *ctx)
        * corresponding sources.
        */
       bi_foreach_predecessor(blk, pred) {
-         BITSET_WORD *live = ralloc_array(blk, BITSET_WORD, words);
          __bitset_copy(live, blk->ssa_live_in, words);
 
          /* Kill write */
@@ -100,5 +101,6 @@ bi_compute_liveness_ssa(bi_context *ctx)
       }
    }
 
+   free(live);
    u_worklist_fini(&worklist);
 }
