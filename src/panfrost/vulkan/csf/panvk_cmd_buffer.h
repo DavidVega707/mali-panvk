@@ -32,7 +32,11 @@ struct panvk_sync_scope {
    VkAccessFlags2 access;
 };
 
+#if PAN_ARCH >= 12
+#define MAX_VBS 32
+#else
 #define MAX_VBS 16
+#endif
 #define MAX_RTS 8
 #if PAN_ARCH >= 14
 #define MAX_LAYERS_PER_TILER_DESC 256

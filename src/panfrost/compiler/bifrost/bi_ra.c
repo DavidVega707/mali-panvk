@@ -212,70 +212,298 @@ bi_liveness_ins_update_ra(uint8_t *live, bi_instr *ins)
    }
 }
 
-static bool
-liveness_block_update(bi_block *blk, unsigned temp_count)
+#define BI_RA_LIVE_CHUNK 64u
+
+static inline void
+or_bytes(uint8_t *dst, const uint8_t *src, unsigned count)
 {
-   bool progress = false;
-
-   /* live_out[s] = sum { p in succ[s] } ( live_in[p] ) */
-   bi_foreach_successor(blk, succ) {
-      for (unsigned i = 0; i < temp_count; ++i)
-         blk->live_out[i] |= succ->live_in[i];
+   unsigned i = 0;
+   for (; i + 8 <= count; i += 8) {
+      uint64_t d, s;
+      memcpy(&d, dst + i, 8);
+      memcpy(&s, src + i, 8);
+      d |= s;
+      memcpy(dst + i, &d, 8);
    }
+   for (; i < count; ++i)
+      dst[i] |= src[i];
+}
 
-   uint8_t *live = ralloc_array(blk, uint8_t, temp_count);
-   memcpy(live, blk->live_out, temp_count);
+/* Branchless u64 OR; returns true if dst gained at least one bit. */
+static inline bool
+or_bytes_changed(uint8_t *dst, const uint8_t *src, unsigned count)
+{
+   uint64_t diff = 0;
+   unsigned i = 0;
+   for (; i + 8 <= count; i += 8) {
+      uint64_t d, s;
+      memcpy(&d, dst + i, 8);
+      memcpy(&s, src + i, 8);
+      uint64_t nd = d | s;
+      diff |= (nd ^ d);
+      memcpy(dst + i, &nd, 8);
+   }
+   for (; i < count; ++i) {
+      uint8_t nd = dst[i] | src[i];
+      diff |= (nd ^ dst[i]);
+      dst[i] = nd;
+   }
+   return diff != 0;
+}
 
-   bi_foreach_instr_in_block_rev(blk, ins)
-      bi_liveness_ins_update_ra(live, ins);
+struct bi_ra_kill_ent {
+   uint32_t v;
+   uint8_t k;
+};
 
-   /* To figure out progress, diff live_in */
+struct bi_ra_kill_vec {
+   struct bi_ra_kill_ent *e;
+   uint32_t len;
+   uint32_t cap;
+};
 
-   for (unsigned i = 0; (i < temp_count) && !progress; ++i)
-      progress |= (blk->live_in[i] != live[i]);
+static int
+cmp_kill_ent(const void *a, const void *b)
+{
+   uint32_t va = ((const struct bi_ra_kill_ent *)a)->v;
+   uint32_t vb = ((const struct bi_ra_kill_ent *)b)->v;
+   return (va > vb) - (va < vb);
+}
 
-   ralloc_free(blk->live_in);
-   blk->live_in = live;
-
-   return progress;
+static inline unsigned
+find_first_kill(const struct bi_ra_kill_vec *kv, uint32_t target)
+{
+   unsigned lo = 0, hi = kv->len;
+   while (lo < hi) {
+      unsigned mid = lo + ((hi - lo) >> 1);
+      if (kv->e[mid].v < target)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+   return lo;
 }
 
 /* Globally, liveness analysis uses a fixed-point algorithm based on a
- * worklist. We initialize a work list with the exit block. We iterate the work
- * list to compute live_in from live_out for each block on the work list,
- * adding the predecessors of the block to the work list if we made progress.
+ * worklist (exit -> entry via push_tail/pop_tail/push_head). Using per-block
+ * GEN/KILL summaries and 64-byte dirty chunk bitmasks avoids scanning/copying
+ * full ssa_alloc arrays on every iteration while remaining bit-identical to the
+ * dense algorithm. A single reusable slab on ctx eliminates scudo churn.
  */
-
 static void
 bi_compute_liveness_ra(bi_context *ctx)
 {
-   u_worklist worklist;
-   bi_worklist_init(ctx, &worklist);
-
-   bi_foreach_block(ctx, block) {
-      ralloc_free(block->live_in);
-      ralloc_free(block->live_out);
-
-      block->live_in = rzalloc_array(block, uint8_t, ctx->ssa_alloc);
-      block->live_out = rzalloc_array(block, uint8_t, ctx->ssa_alloc);
-
-      bi_worklist_push_tail(&worklist, block);
+   const unsigned sa = ctx->ssa_alloc;
+   const unsigned nb = ctx->num_blocks;
+   if (!sa || !nb) {
+      bi_foreach_block(ctx, block) {
+         block->live_in = NULL;
+         block->live_out = NULL;
+      }
+      return;
    }
 
-   while (!u_worklist_is_empty(&worklist)) {
-      /* Pop off in reverse order since liveness is backwards */
-      bi_block *blk = bi_worklist_pop_tail(&worklist);
+   /* Allocate/reuse one contiguous slab for all blocks' live_in and live_out. */
+   const size_t need = (size_t)nb * 2u * sa;
+   if (need > ctx->ra_live_slab_cap) {
+      ralloc_free(ctx->ra_live_slab);
+      ctx->ra_live_slab = ralloc_size(ctx, need);
+      ctx->ra_live_slab_cap = need;
+   }
+   memset(ctx->ra_live_slab, 0, need);
 
-      /* Update liveness information. If we made progress, we need to
-       * reprocess the predecessors
-       */
-      if (liveness_block_update(blk, ctx->ssa_alloc)) {
-         bi_foreach_predecessor(blk, pred)
-            bi_worklist_push_head(&worklist, *pred);
+   bi_foreach_block(ctx, block) {
+      const unsigned idx = block->index;
+      block->live_in = ctx->ra_live_slab + (size_t)(2u * idx) * sa;
+      block->live_out = ctx->ra_live_slab + (size_t)(2u * idx + 1u) * sa;
+   }
+
+   const unsigned nc = (sa + BI_RA_LIVE_CHUNK - 1u) / BI_RA_LIVE_CHUNK;
+   const unsigned ncw = (nc + 63u) / 64u;
+   uint64_t *dirty_out = calloc((size_t)nb * ncw, sizeof(uint64_t));
+   uint64_t *kill_ch = calloc((size_t)nb * ncw, sizeof(uint64_t));
+   struct bi_ra_kill_vec *kills = calloc(nb, sizeof(*kills));
+
+   uint8_t *scratch_g = calloc(sa, 1);
+   uint8_t *scratch_k = calloc(sa, 1);
+   uint32_t *stamp = calloc(sa, sizeof(uint32_t));
+   uint32_t *touched = malloc((size_t)sa * sizeof(uint32_t));
+   uint32_t cs = 0;
+
+   /* Pass 1 (exit -> entry): summarize each block's GEN (seeded directly into
+    * live_in) and KILL, and push initial GEN chunks into predecessors' live_out.
+    */
+   bi_foreach_block_rev(ctx, blk) {
+      const unsigned idx = blk->index;
+      if (++cs == 0) {
+         memset(stamp, 0, (size_t)sa * sizeof(uint32_t));
+         cs = 1;
+      }
+      uint32_t nt = 0;
+
+      bi_foreach_instr_in_block_rev(blk, ins) {
+         bi_foreach_dest(ins, d) {
+            uint8_t w = bi_writemask(ins, d);
+            if (!w)
+               continue;
+            uint32_t v = ins->dest[d].value;
+            if (stamp[v] != cs) {
+               stamp[v] = cs;
+               touched[nt++] = v;
+               scratch_g[v] = 0;
+               scratch_k[v] = 0;
+            }
+            scratch_g[v] &= ~w;
+            scratch_k[v] |= w;
+         }
+         bi_foreach_ssa_src(ins, src) {
+            unsigned count = bi_count_read_registers(ins, src);
+            uint8_t g = (uint8_t)(BITFIELD_MASK(count) << ins->src[src].offset);
+            if (!g)
+               continue;
+            uint32_t v = ins->src[src].value;
+            if (stamp[v] != cs) {
+               stamp[v] = cs;
+               touched[nt++] = v;
+               scratch_g[v] = 0;
+               scratch_k[v] = 0;
+            }
+            scratch_g[v] |= g;
+         }
+      }
+
+      /* Track which chunks have nonzero GEN so we only push each chunk once. */
+      uint64_t *my_kill_ch = kill_ch + (size_t)idx * ncw;
+      uint32_t klen = 0;
+      for (uint32_t t = 0; t < nt; ++t) {
+         uint32_t v = touched[t];
+         uint8_t g = scratch_g[v];
+         uint8_t k = scratch_k[v];
+         if (g)
+            blk->live_in[v] = g;
+         if (k) {
+            klen++;
+            unsigned ch = v / BI_RA_LIVE_CHUNK;
+            my_kill_ch[ch >> 6] |= 1ull << (ch & 63);
+         }
+      }
+      if (klen) {
+         kills[idx].e = malloc((size_t)klen * sizeof(*kills[idx].e));
+         kills[idx].cap = klen;
+      }
+      for (uint32_t t = 0; t < nt; ++t) {
+         uint32_t v = touched[t];
+         uint8_t k = scratch_k[v];
+         if (k)
+            kills[idx].e[kills[idx].len++] = (struct bi_ra_kill_ent){ v, k };
+         scratch_g[v] = 0;
+         scratch_k[v] = 0;
+      }
+      if (kills[idx].len > 16)
+         qsort(kills[idx].e, kills[idx].len, sizeof(*kills[idx].e), cmp_kill_ent);
+
+      /* Propagate GEN chunks (deduplicated per chunk via stamp). */
+      if (++cs == 0) {
+         memset(stamp, 0, (size_t)sa * sizeof(uint32_t));
+         cs = 1;
+      }
+      for (uint32_t t = 0; t < nt; ++t) {
+         uint32_t v = touched[t];
+         if (!blk->live_in[v])
+            continue;
+         unsigned ch = v / BI_RA_LIVE_CHUNK;
+         if (stamp[ch] == cs)
+            continue;
+         stamp[ch] = cs;
+         unsigned off = ch * BI_RA_LIVE_CHUNK;
+         unsigned len = (off + BI_RA_LIVE_CHUNK <= sa) ? BI_RA_LIVE_CHUNK : (sa - off);
+         bi_foreach_predecessor(blk, pred) {
+            unsigned pi = (*pred)->index;
+            if (or_bytes_changed((*pred)->live_out + off, blk->live_in + off, len))
+               dirty_out[(size_t)pi * ncw + (ch >> 6)] |= 1ull << (ch & 63);
+         }
+      }
+   }
+
+   free(scratch_g);
+   free(scratch_k);
+   free(stamp);
+   free(touched);
+
+   /* Seed worklist in ascending index order with push_tail so pop_tail sweeps
+    * exit -> entry (matching original Mesa traversal order).
+    */
+   u_worklist worklist;
+   bi_worklist_init(ctx, &worklist);
+   bi_foreach_block(ctx, blk) {
+      const uint64_t *my_dirty = dirty_out + (size_t)blk->index * ncw;
+      for (unsigned w = 0; w < ncw; ++w) {
+         if (my_dirty[w]) {
+            bi_worklist_push_tail(&worklist, blk);
+            break;
+         }
+      }
+   }
+
+   uint8_t tmp[BI_RA_LIVE_CHUNK];
+   while (!u_worklist_is_empty(&worklist)) {
+      bi_block *blk = bi_worklist_pop_tail(&worklist);
+      const unsigned idx = blk->index;
+      uint64_t *my_dirty = dirty_out + (size_t)idx * ncw;
+      const uint64_t *my_kill_ch = kill_ch + (size_t)idx * ncw;
+      const struct bi_ra_kill_vec *kv = &kills[idx];
+
+      for (unsigned w = 0; w < ncw; ++w) {
+         uint64_t m = my_dirty[w];
+         if (!m)
+            continue;
+         my_dirty[w] = 0;
+         uint64_t km = my_kill_ch[w];
+
+         while (m) {
+            int b = __builtin_ctzll(m);
+            m &= m - 1;
+            unsigned ch = (w * 64u) + (unsigned)b;
+            unsigned off = ch * BI_RA_LIVE_CHUNK;
+            unsigned len = (off + BI_RA_LIVE_CHUNK <= sa) ? BI_RA_LIVE_CHUNK : (sa - off);
+            const uint8_t *src = blk->live_out + off;
+
+            if (km & (1ull << b)) {
+               memcpy(tmp, src, len);
+               if (kv->len <= 16) {
+                  for (uint32_t j = 0; j < kv->len; ++j) {
+                     uint32_t v = kv->e[j].v;
+                     if (v >= off && v < off + len)
+                        tmp[v - off] &= ~kv->e[j].k;
+                  }
+               } else {
+                  for (uint32_t j = find_first_kill(kv, off);
+                       j < kv->len && kv->e[j].v < off + len; ++j) {
+                     tmp[kv->e[j].v - off] &= ~kv->e[j].k;
+                  }
+               }
+               src = tmp;
+            }
+
+            if (or_bytes_changed(blk->live_in + off, src, len)) {
+               bi_foreach_predecessor(blk, pred) {
+                  unsigned pi = (*pred)->index;
+                  if (or_bytes_changed((*pred)->live_out + off, blk->live_in + off, len)) {
+                     dirty_out[(size_t)pi * ncw + w] |= 1ull << b;
+                     bi_worklist_push_head(&worklist, *pred);
+                  }
+               }
+            }
+         }
       }
    }
 
    u_worklist_fini(&worklist);
+   for (unsigned i = 0; i < nb; ++i)
+      free(kills[i].e);
+   free(kills);
+   free(kill_ch);
+   free(dirty_out);
 }
 
 /* Construct an affinity mask such that the vector with `count` elements does
@@ -348,25 +576,45 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
 
          l->affinity[node] &= affinity;
 
-         for (unsigned i = 0; i < node_count; ++i) {
+         const uint8_t dmask = bi_writemask(ins, d);
+         const bool mov_coalesce =
+            (ins->op == BI_OPCODE_MOV_I32 && bi_is_ssa(ins->src[0]));
+         const unsigned mov_src = mov_coalesce ? ins->src[0].value : 0;
+         const uint8_t mov_clr =
+            mov_coalesce ? (uint8_t)~BITFIELD_BIT(ins->src[0].offset) : 0xff;
+
+         /* Nodes only interfere if they occupy /different values/ at the same
+          * time (Boissinot). Scan 8 bytes at a time to skip zero stretches.
+          */
+         unsigned i = 0;
+         for (; i + 8 <= node_count; i += 8) {
+            uint64_t w;
+            memcpy(&w, live + i, 8);
+            if (!w)
+               continue;
+            for (unsigned k = 0; k < 8; ++k) {
+               uint8_t r = (uint8_t)(w >> (k * 8));
+               if (!r)
+                  continue;
+               unsigned idx = i + k;
+               if (mov_coalesce && idx == mov_src) {
+                  r &= mov_clr;
+                  if (!r)
+                     continue;
+               }
+               lcra_add_node_interference(l, node, dmask, idx, r);
+            }
+         }
+         for (; i < node_count; ++i) {
             uint8_t r = live[i];
-
-            /* Nodes only interfere if they occupy
-             * /different values/ at the same time
-             * (Boissinot). In particular, sources of
-             * moves do not interfere with their
-             * destinations. This enables a limited form of
-             * coalescing.
-             */
-            if (ins->op == BI_OPCODE_MOV_I32 && bi_is_ssa(ins->src[0]) &&
-                i == ins->src[0].value) {
-
-               r &= ~BITFIELD_BIT(ins->src[0].offset);
+            if (!r)
+               continue;
+            if (mov_coalesce && i == mov_src) {
+               r &= mov_clr;
+               if (!r)
+                  continue;
             }
-
-            if (r) {
-               lcra_add_node_interference(l, node, bi_writemask(ins, d), i, r);
-            }
+            lcra_add_node_interference(l, node, dmask, i, r);
          }
 
          unsigned node_first = ins->dest[0].value;
@@ -410,7 +658,18 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
             BITFIELD64_MASK(16) |
             BITFIELD64_BIT(bi_preload_reg(BI_PRELOAD_BLEND_LINK, arch));
 
-         for (unsigned i = 0; i < node_count; ++i) {
+         unsigned i = 0;
+         for (; i + 8 <= node_count; i += 8) {
+            uint64_t w;
+            memcpy(&w, live + i, 8);
+            if (!w)
+               continue;
+            for (unsigned k = 0; k < 8; ++k) {
+               if ((w >> (k * 8)) & 0xff)
+                  l->affinity[i + k] &= ~clobber;
+            }
+         }
+         for (; i < node_count; ++i) {
             if (live[i])
                l->affinity[i] &= ~clobber;
          }
@@ -430,14 +689,15 @@ bi_compute_interference(bi_context *ctx, struct lcra_state *l, bool full_regs)
    bi_compute_liveness_ra(ctx);
    bi_postra_liveness(ctx);
 
+   uint8_t *live = ctx->ssa_alloc ? malloc(ctx->ssa_alloc) : NULL;
    bi_foreach_block_rev(ctx, blk) {
-      uint8_t *live = mem_dup(blk->live_out, ctx->ssa_alloc);
+      if (ctx->ssa_alloc)
+         memcpy(live, blk->live_out, ctx->ssa_alloc);
 
       bi_mark_interference(blk, l, live, blk->reg_live_out, ctx->ssa_alloc,
                            ctx->inputs->is_blend, !full_regs, ctx->arch);
-
-      free(live);
    }
+   free(live);
 }
 
 static struct lcra_state *
@@ -896,12 +1156,13 @@ bi_lower_vector(bi_context *ctx, unsigned first_reg)
    /* After generating a pile of moves, clean up */
    bi_compute_liveness_ra(ctx);
 
+   uint8_t *live = ctx->ssa_alloc ? malloc(ctx->ssa_alloc) : NULL;
    bi_foreach_block_rev(ctx, block) {
-      uint8_t *live = rzalloc_array(block, uint8_t, ctx->ssa_alloc);
+      if (ctx->ssa_alloc)
+         memset(live, 0, ctx->ssa_alloc);
 
       bi_foreach_successor(block, succ) {
-         for (unsigned i = 0; i < ctx->ssa_alloc; ++i)
-            live[i] |= succ->live_in[i];
+         or_bytes(live, succ->live_in, ctx->ssa_alloc);
       }
 
       bi_foreach_instr_in_block_safe_rev(block, ins) {
@@ -918,9 +1179,10 @@ bi_lower_vector(bi_context *ctx, unsigned first_reg)
             bi_liveness_ins_update_ra(live, ins);
       }
 
-      ralloc_free(block->live_in);
-      block->live_in = live;
+      if (ctx->ssa_alloc)
+         memcpy(block->live_in, live, ctx->ssa_alloc);
    }
+   free(live);
 }
 
 static bool bi_is_tied(const bi_instr *I);

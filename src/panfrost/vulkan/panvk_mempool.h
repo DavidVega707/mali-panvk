@@ -47,6 +47,9 @@ struct panvk_pool_properties {
    /* Allocation granularity. */
    size_t slab_size;
 
+   /* Zeroed, flushed guard bytes reserved past the end of each slab/big_bo. */
+   size_t guard_bytes;
+
    /* Label for created BOs */
    const char *label;
 

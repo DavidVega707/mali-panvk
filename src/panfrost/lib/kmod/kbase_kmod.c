@@ -343,11 +343,16 @@ struct kbase_kmod_bo {
    void *anchor;
    size_t anchor_size;
    int dmabuf_fd;
+   uint64_t alloc_ns;
+   struct list_head live_link;
+   bool live_tracked;
+   const char *tag;
    bool exec;
    bool placeable;
 };
 
 static bool kbase_dmabuf_available(void);
+static void kbase_bo_live_add(struct kbase_kmod_bo *kbase_bo);
 
 struct kbase_kmod_vm {
    struct pan_kmod_vm base;
@@ -1027,6 +1032,7 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
             pan_kmod_bo_init(&bo->base, dev, exclusive_vm,
                              pages * 4096, flags,
                              p_atomic_inc_return(&kbase_dev->next_handle));
+            kbase_bo_live_add(bo);
             return &bo->base;
          }
          close(dmabuf_fd);
@@ -1106,13 +1112,284 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
 
    pan_kmod_bo_init(&bo->base, dev, exclusive_vm, pages * 4096, flags,
                     p_atomic_inc_return(&kbase_dev->next_handle));
+   kbase_bo_live_add(bo);
    return &bo->base;
+}
+
+#define KBASE_BO_FREE_RING_SIZE 8192
+struct kbase_bo_free_rec {
+   uint64_t va;
+   uint64_t size;
+   uint64_t free_ns;
+   uint32_t flags;
+   const char *tag;
+   bool exec;
+   bool dmabuf;
+   bool placeable;
+};
+
+static pthread_mutex_t bo_diag_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct kbase_bo_free_rec bo_free_ring[KBASE_BO_FREE_RING_SIZE];
+static uint32_t bo_free_ring_idx;
+static uint64_t bo_free_ring_total;
+static struct list_head bo_live_list = { &bo_live_list, &bo_live_list };
+
+static uint64_t ks_now(void);
+
+static bool
+kbase_c3_diag_enabled(void)
+{
+   static int cached = -1;
+   if (unlikely(cached < 0)) {
+      const char *env = getenv("PANVK_C3_DIAG");
+      cached = (env && env[0] == '1') ? 1 : 0;
+   }
+   return cached != 0;
+}
+
+void
+pan_kmod_kbase_bo_set_tag(struct pan_kmod_bo *bo, const char *tag)
+{
+   if (likely(!kbase_c3_diag_enabled()))
+      return;
+   if (!bo || !bo->dev || !pan_kmod_dev_is_kbase(bo->dev))
+      return;
+   struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
+   pthread_mutex_lock(&bo_diag_lock);
+   kbase_bo->tag = tag;
+   pthread_mutex_unlock(&bo_diag_lock);
+}
+
+static void
+kbase_bo_live_add(struct kbase_kmod_bo *kbase_bo)
+{
+   if (likely(!kbase_c3_diag_enabled()) || !kbase_bo->gpu_va)
+      return;
+   kbase_bo->alloc_ns = ks_now();
+   pthread_mutex_lock(&bo_diag_lock);
+   list_addtail(&kbase_bo->live_link, &bo_live_list);
+   kbase_bo->live_tracked = true;
+   pthread_mutex_unlock(&bo_diag_lock);
+}
+
+static void
+kbase_bo_free_ring_record_raw(uint64_t va, uint64_t size, uint32_t flags,
+                              bool exec, bool dmabuf, bool placeable)
+{
+   if (likely(!kbase_c3_diag_enabled()) || !va)
+      return;
+   pthread_mutex_lock(&bo_diag_lock);
+   bo_free_ring[bo_free_ring_idx] = (struct kbase_bo_free_rec){
+      .va = va,
+      .size = size,
+      .free_ns = ks_now(),
+      .flags = flags,
+      .tag = "indirect_cs",
+      .exec = exec,
+      .dmabuf = dmabuf,
+      .placeable = placeable,
+   };
+   bo_free_ring_idx = (bo_free_ring_idx + 1) % KBASE_BO_FREE_RING_SIZE;
+   bo_free_ring_total++;
+   pthread_mutex_unlock(&bo_diag_lock);
+}
+
+static void
+kbase_bo_live_remove_and_record_free(struct kbase_kmod_bo *kbase_bo,
+                                     uint64_t size, uint32_t flags)
+{
+   if (likely(!kbase_c3_diag_enabled()))
+      return;
+   pthread_mutex_lock(&bo_diag_lock);
+   if (kbase_bo->live_tracked) {
+      list_del(&kbase_bo->live_link);
+      kbase_bo->live_tracked = false;
+   }
+   if (kbase_bo->gpu_va) {
+      bo_free_ring[bo_free_ring_idx] = (struct kbase_bo_free_rec){
+         .va = kbase_bo->gpu_va,
+         .size = size,
+         .free_ns = ks_now(),
+         .flags = flags,
+         .tag = kbase_bo->tag,
+         .exec = kbase_bo->exec,
+         .dmabuf = kbase_bo->dmabuf_fd >= 0,
+         .placeable = kbase_bo->placeable,
+      };
+      bo_free_ring_idx = (bo_free_ring_idx + 1) % KBASE_BO_FREE_RING_SIZE;
+      bo_free_ring_total++;
+   }
+   pthread_mutex_unlock(&bo_diag_lock);
+}
+
+static void
+kbase_dump_proc_maps_near(uint64_t sideband)
+{
+   FILE *f = fopen("/proc/self/maps", "r");
+   if (!f) {
+      mesa_loge("kbase: maps open failed (err=%d)", errno);
+      return;
+   }
+   char line[512];
+   char prev_line[512] = {0};
+   char next_line[512] = {0};
+   uint64_t prev_end = 0;
+   uint64_t next_start = UINT64_MAX;
+   bool matched = false;
+   while (fgets(line, sizeof(line), f)) {
+      unsigned long long lo = 0, hi = 0;
+      if (sscanf(line, "%llx-%llx", &lo, &hi) != 2)
+         continue;
+      size_t len = strlen(line);
+      if (len && line[len - 1] == '\n')
+         line[len - 1] = '\0';
+      if (lo <= sideband && sideband < hi) {
+         mesa_loge("kbase: maps MATCH %s", line);
+         matched = true;
+         break;
+      }
+      if (hi <= sideband && hi > prev_end) {
+         prev_end = hi;
+         snprintf(prev_line, sizeof(prev_line), "%s", line);
+      }
+      if (lo > sideband && lo < next_start) {
+         next_start = lo;
+         snprintf(next_line, sizeof(next_line), "%s", line);
+      }
+   }
+   fclose(f);
+   if (!matched) {
+      mesa_loge("kbase: maps NO exact match; prev(dist=0x%" PRIx64 "): %s",
+                prev_end ? sideband - prev_end : 0, prev_line[0] ? prev_line : "(none)");
+      mesa_loge("kbase: maps next(dist=0x%" PRIx64 "): %s",
+                next_start != UINT64_MAX ? next_start - sideband : 0,
+                next_line[0] ? next_line : "(none)");
+   }
+}
+
+static void
+kbase_dump_bo_free_near(uint64_t sideband)
+{
+   if (!kbase_c3_diag_enabled())
+      return;
+   struct kbase_bo_free_rec snap_live_best = {0};
+   uint64_t live_best_dist = UINT64_MAX;
+   unsigned live_matches = 0;
+   unsigned live_total = 0;
+   struct kbase_bo_free_rec live_match_recs[4];
+   uint64_t now = ks_now();
+
+   struct kbase_bo_free_rec *snap =
+      malloc(KBASE_BO_FREE_RING_SIZE * sizeof(*snap));
+   uint32_t count = 0;
+   uint64_t total = 0;
+
+   pthread_mutex_lock(&bo_diag_lock);
+   list_for_each_entry(struct kbase_kmod_bo, b, &bo_live_list, live_link) {
+      live_total++;
+      const uint64_t sz = b->anchor_size ? b->anchor_size : b->base.size;
+      const uint64_t end = b->gpu_va + sz;
+      if (b->gpu_va <= sideband && sideband < end) {
+         if (live_matches < ARRAY_SIZE(live_match_recs)) {
+            live_match_recs[live_matches] = (struct kbase_bo_free_rec){
+               .va = b->gpu_va, .size = sz, .free_ns = b->alloc_ns,
+               .flags = b->base.flags, .tag = b->tag, .exec = b->exec,
+               .dmabuf = b->dmabuf_fd >= 0, .placeable = b->placeable,
+            };
+         }
+         live_matches++;
+      } else {
+         const uint64_t dist = sideband < b->gpu_va ? b->gpu_va - sideband : sideband - end;
+         if (dist < live_best_dist) {
+            live_best_dist = dist;
+            snap_live_best = (struct kbase_bo_free_rec){
+               .va = b->gpu_va, .size = sz, .free_ns = b->alloc_ns,
+               .flags = b->base.flags, .tag = b->tag, .exec = b->exec,
+               .dmabuf = b->dmabuf_fd >= 0, .placeable = b->placeable,
+            };
+         }
+      }
+   }
+   total = bo_free_ring_total;
+   count = total < KBASE_BO_FREE_RING_SIZE ? (uint32_t)total : KBASE_BO_FREE_RING_SIZE;
+   if (snap)
+      memcpy(snap, bo_free_ring, KBASE_BO_FREE_RING_SIZE * sizeof(*snap));
+   pthread_mutex_unlock(&bo_diag_lock);
+
+   if (live_matches) {
+      for (unsigned i = 0; i < MIN2(live_matches, ARRAY_SIZE(live_match_recs)); i++) {
+         const struct kbase_bo_free_rec *r = &live_match_recs[i];
+         mesa_loge("kbase: bo_LIVE MATCH (%u/%u, live_total=%u) sideband=0x%016" PRIx64
+                   " in [0x%016" PRIx64 "..0x%016" PRIx64 ") size=%" PRIu64
+                   " off=0x%" PRIx64 " age=%.2fms flags=0x%x exec=%d dmabuf=%d placeable=%d tag=%s",
+                   i + 1, live_matches, live_total, sideband, r->va, r->va + r->size,
+                   r->size, sideband - r->va,
+                   (now >= r->free_ns ? (double)(now - r->free_ns) / 1e6 : 0.0),
+                   r->flags, r->exec, r->dmabuf, r->placeable, r->tag ? r->tag : "other");
+      }
+   } else if (live_best_dist != UINT64_MAX) {
+      const struct kbase_bo_free_rec *r = &snap_live_best;
+      mesa_loge("kbase: bo_LIVE NO match (live_total=%u); closest [0x%016" PRIx64 "..0x%016" PRIx64
+                ") dist=0x%" PRIx64 " size=%" PRIu64 " flags=0x%x exec=%d dmabuf=%d placeable=%d tag=%s",
+                live_total, r->va, r->va + r->size, live_best_dist, r->size,
+                r->flags, r->exec, r->dmabuf, r->placeable, r->tag ? r->tag : "other");
+   }
+
+   unsigned matches = 0;
+   uint64_t best_dist = UINT64_MAX;
+   int best_idx = -1;
+   if (snap) {
+      for (uint32_t i = 0; i < count; i++) {
+         const struct kbase_bo_free_rec *r = &snap[i];
+         if (!r->va || !r->size)
+            continue;
+         const uint64_t end = r->va + r->size;
+         if (r->va <= sideband && sideband < end) {
+            matches++;
+            if (matches <= 8) {
+               mesa_loge("kbase: bo_free MATCH sideband=0x%016" PRIx64
+                         " in [0x%016" PRIx64 "..0x%016" PRIx64 ") size=%" PRIu64
+                         " off=0x%" PRIx64 " age=%.2fms flags=0x%x exec=%d dmabuf=%d placeable=%d tag=%s",
+                         sideband, r->va, end, r->size, sideband - r->va,
+                         (now >= r->free_ns ? (double)(now - r->free_ns) / 1e6 : 0.0),
+                         r->flags, r->exec, r->dmabuf, r->placeable, r->tag ? r->tag : "other");
+            }
+         } else {
+            const uint64_t dist = sideband < r->va ? r->va - sideband : sideband - end;
+            if (dist < best_dist) {
+               best_dist = dist;
+               best_idx = (int)i;
+            }
+         }
+      }
+      if (!matches) {
+         if (best_idx >= 0) {
+            const struct kbase_bo_free_rec *r = &snap[best_idx];
+            mesa_loge("kbase: bo_free NO exact match (total=%" PRIu64 ", ring=%u); closest "
+                      "[0x%016" PRIx64 "..0x%016" PRIx64 ") dist=0x%" PRIx64
+                      " size=%" PRIu64 " age=%.2fms flags=0x%x exec=%d dmabuf=%d placeable=%d tag=%s",
+                      total, count, r->va, r->va + r->size, best_dist, r->size,
+                      (now >= r->free_ns ? (double)(now - r->free_ns) / 1e6 : 0.0),
+                      r->flags, r->exec, r->dmabuf, r->placeable, r->tag ? r->tag : "other");
+         } else {
+            mesa_loge("kbase: bo_free ring empty (total=%" PRIu64 ")", total);
+         }
+      } else if (matches > 8) {
+         mesa_loge("kbase: bo_free ... (%u total matches)", matches);
+      }
+      free(snap);
+   }
+
+   kbase_dump_proc_maps_near(sideband);
 }
 
 static void
 kbase_kmod_bo_free(struct pan_kmod_bo *bo)
 {
    struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
+   const uint64_t rec_size = kbase_bo->anchor_size ? kbase_bo->anchor_size : bo->size;
+
+   kbase_bo_live_remove_and_record_free(kbase_bo, rec_size, bo->flags);
 
    if (kbase_bo->exec) {
       struct kbase_ioctl_mem_free req = {.gpu_addr = kbase_bo->gpu_va};
@@ -1208,6 +1485,7 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
 
    pan_kmod_bo_init(&bo->base, dev, NULL, pages * 4096, PAN_KMOD_BO_FLAG_IMPORTED,
                     p_atomic_inc_return(&kbase_dev->next_handle));
+   kbase_bo_live_add(bo);
 
    struct pan_kmod_bo **slot = util_sparse_array_get(&dev->handle_to_bo.array, bo->base.handle);
    if (!slot) {
@@ -1536,21 +1814,39 @@ static void kbase_csf_direct_end(struct kbase_csf_dev *c);
 
 bool
 pan_kmod_kbase_sync_csf_wait_seq(const uint32_t *handles, unsigned count, const void *group,
-                                 uint64_t *seq)
+                                 uint64_t *seqs, unsigned max_seqs, unsigned *nr_seqs)
 {
    bool ok = true;
-   *seq = 0;
+   unsigned n = 0;
+   *nr_seqs = 0;
    pthread_mutex_lock(&ks_lock);
    for (unsigned i = 0; i < count && ok; i++) {
       const struct ks_obj *o = ks_get(handles[i]);
       if (o && o->state == KS_SIGNALED)
          continue;
-      if (!o || o->state != KS_SUBMITTED || o->csf_group != group)
+      if (!o || o->state != KS_SUBMITTED || o->csf_group != group) {
          ok = false;
-      else
-         *seq = MAX2(*seq, o->csf_seq);
+         break;
+      }
+      if (!o->csf_seq)
+         continue;
+      bool seen = false;
+      for (unsigned j = 0; j < n; j++) {
+         if (seqs[j] == o->csf_seq) {
+            seen = true;
+            break;
+         }
+      }
+      if (!seen) {
+         if (n >= max_seqs) {
+            ok = false;
+            break;
+         }
+         seqs[n++] = o->csf_seq;
+      }
    }
    pthread_mutex_unlock(&ks_lock);
+   *nr_seqs = ok ? n : 0;
    return ok;
 }
 
@@ -3092,10 +3388,32 @@ kbase_csf_pump(struct kbase_csf_dev *c, bool dbg, int kbase_poll_hint, bool from
                    "sideband 0x%016" PRIx64 ", queue %u",
                    handle, kind < ARRAY_SIZE(kinds) ? kinds[kind] : "unknown", kind, status,
                    status & 0xff, sideband, kind == 1 ? notes[o + 36] : 0);
+         kbase_dump_bo_free_near(sideband);
          pthread_mutex_lock(&c->lock);
          list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link) {
-            if (g->handle == handle)
+            if (g->handle == handle) {
                g->faulted = true;
+               mesa_loge("kbase: group %u state: nr_subs=%u next_seq=%" PRIu64 " done_seq=%" PRIu64,
+                         g->handle, g->nr_subs, g->next_seq, g->done_seq);
+               for (unsigned q = 0; q < g->nr_queues; q++) {
+                  const struct kbase_csf_ring *r = &g->ring[q];
+                  mesa_loge("kbase:   q%u seqno=%" PRIu64 " err=0x%x insert=%" PRIu64
+                            " in=%" PRIu64 " out=%" PRIu64 " active=%" PRIu64 " signals=%" PRIu64,
+                            q, (uint64_t)g->seqno[q * 8],
+                            ((volatile uint32_t *)&g->seqno[q * 8])[2],
+                            r->insert, (uint64_t)r->input[0], (uint64_t)r->output[0],
+                            (uint64_t)r->output[1], r->signals);
+               }
+               if (g->nr_subs) {
+                  const struct kbase_csf_sub *f = &g->subs[g->first_sub];
+                  const struct kbase_csf_sub *l =
+                     &g->subs[(g->first_sub + g->nr_subs - 1) % KBASE_CSF_MAX_SUBS];
+                  mesa_loge("kbase:   first sub seq=%" PRIu64 " mask=0x%x tgt=[%" PRIu64 ",%" PRIu64 ",%" PRIu64 "]"
+                            " | last sub seq=%" PRIu64 " mask=0x%x tgt=[%" PRIu64 ",%" PRIu64 ",%" PRIu64 "]",
+                            f->seq, f->mask, f->target[0], f->target[1], f->target[2],
+                            l->seq, l->mask, l->target[0], l->target[1], l->target[2]);
+               }
+            }
          }
          pthread_mutex_unlock(&c->lock);
       }
@@ -3126,8 +3444,12 @@ kbase_csf_pump(struct kbase_csf_dev *c, bool dbg, int kbase_poll_hint, bool from
    pthread_mutex_unlock(&c->lock);
 
    for (unsigned i = 0; i < n; i++) {
-      if (fin[i].indirect_cpu)
+      if (fin[i].indirect_cpu) {
+         kbase_bo_free_ring_record_raw((uint64_t)(uintptr_t)fin[i].indirect_cpu,
+                                       fin[i].indirect_size, 0x80000000u,
+                                       false, false, false);
          munmap(fin[i].indirect_cpu, fin[i].indirect_size);
+      }
       if (fin[i].nr_signals) {
          uint32_t *sigs = fin[i].heap_signals ? fin[i].heap_signals : fin[i].inline_signals;
          ks_set(sigs, fin[i].nr_signals, KS_SIGNALED);
@@ -3583,7 +3905,8 @@ kbase_csf_ring_active(const struct kbase_csf_ring *r)
 uint64_t
 pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
                           const struct pan_kmod_kbase_cs_call *calls, unsigned nr_calls,
-                          uint32_t signal_queue_mask, uint64_t wait_seq,
+                          uint32_t signal_queue_mask,
+                          const uint64_t *wait_seqs, unsigned nr_wait_seqs,
                           const uint32_t *prior_waits,
                           const uint32_t *signal_handles, unsigned nr_signals,
                           pan_kmod_kbase_done_cb done, void *data)
@@ -3600,8 +3923,8 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
 
    bool faulted = g->faulted;
    uint32_t wait_mask = 0;
-   uint64_t wait_target[PAN_KMOD_KBASE_CSF_MAX_QUEUES];
-   if (wait_seq || faulted || p_atomic_read(&g->nr_subs) >= KBASE_CSF_MAX_SUBS) {
+   uint64_t wait_target[PAN_KMOD_KBASE_CSF_MAX_QUEUES] = {0};
+   if (nr_wait_seqs || faulted || p_atomic_read(&g->nr_subs) >= KBASE_CSF_MAX_SUBS) {
       pthread_mutex_lock(&c->lock);
       while (g->nr_subs == KBASE_CSF_MAX_SUBS && !g->faulted) {
          c->cond_waiters++;
@@ -3609,12 +3932,21 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
          c->cond_waiters--;
       }
       faulted = g->faulted;
-      /* The submission to wait for, if it is still pending: every queue it signals. */
-      for (unsigned i = 0; wait_seq && i < g->nr_subs; i++) {
-         const struct kbase_csf_sub *ws = &g->subs[(g->first_sub + i) % KBASE_CSF_MAX_SUBS];
-         if (ws->seq == wait_seq) {
-            wait_mask = ws->mask;
-            memcpy(wait_target, ws->target, sizeof(wait_target));
+      /* Accumulate the per-queue maximum target across every waited pending submission. */
+      for (unsigned wi = 0; wi < nr_wait_seqs; wi++) {
+         const uint64_t ws_seq = wait_seqs[wi];
+         if (!ws_seq)
+            continue;
+         for (unsigned i = 0; i < g->nr_subs; i++) {
+            const struct kbase_csf_sub *ws = &g->subs[(g->first_sub + i) % KBASE_CSF_MAX_SUBS];
+            if (ws->seq != ws_seq)
+               continue;
+            u_foreach_bit(q, ws->mask) {
+               if (!(wait_mask & BITFIELD_BIT(q)) || ws->target[q] > wait_target[q])
+                  wait_target[q] = ws->target[q];
+            }
+            wait_mask |= ws->mask;
+            break;
          }
       }
       pthread_mutex_unlock(&c->lock);

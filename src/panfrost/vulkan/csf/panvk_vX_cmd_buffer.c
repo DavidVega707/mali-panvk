@@ -295,6 +295,9 @@ finish_queries(struct panvk_cmd_buffer *cmdbuf)
  * chunk only needs its emitted part (root_chunk.size, set by cs_end());
  * chunks a long CS wrapped into are cleaned whole.
  */
+#define PANVK_CS_CHUNK_BYTES (64 * 1024)
+#define PANVK_CS_GUARD_BYTES 4096
+
 static void
 flush_cs_pool(struct panvk_cmd_buffer *cmdbuf)
 {
@@ -319,8 +322,11 @@ flush_cs_pool(struct panvk_cmd_buffer *cmdbuf)
          }
       }
 
-      if (end == 0) {
-         start = 0;
+      if (end == 0 ||
+          (bo_size > PANVK_CS_GUARD_BYTES + 512 &&
+           end >= bo_size - PANVK_CS_GUARD_BYTES - 512)) {
+         if (end == 0)
+            start = 0;
          end = bo_size;
       }
 
@@ -1047,9 +1053,14 @@ static struct cs_buffer
 alloc_cs_buffer(void *cookie)
 {
    struct panvk_cmd_buffer *cmdbuf = cookie;
-   const unsigned capacity = 64 * 1024 / sizeof(uint64_t);
+   const unsigned capacity =
+      (PANVK_CS_CHUNK_BYTES - PANVK_CS_GUARD_BYTES) / sizeof(uint64_t);
 
-   struct pan_ptr ptr = panvk_cmd_alloc_dev_mem(cmdbuf, cs, capacity * 8, 64);
+   struct pan_ptr ptr =
+      panvk_cmd_alloc_dev_mem(cmdbuf, cs, PANVK_CS_CHUNK_BYTES, 64);
+   if (ptr.cpu)
+      memset((uint8_t *)ptr.cpu + capacity * sizeof(uint64_t), 0,
+             PANVK_CS_GUARD_BYTES);
 
    return (struct cs_buffer){
       .cpu = ptr.cpu,
@@ -1222,6 +1233,7 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
       .create_flags =
          panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_WB_MMAP),
       .slab_size = 64 * 1024,
+      .guard_bytes = 4096,
       .label = "Command buffer descriptor pool",
       .prealloc = false,
       .owns_bos = true,

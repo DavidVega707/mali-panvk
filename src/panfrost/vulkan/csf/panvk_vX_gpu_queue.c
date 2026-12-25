@@ -583,7 +583,7 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
       };
       cs_builder_fini(&b);
       const uint64_t seq =
-         pan_kmod_kbase_csf_submit(queue->kbase_group, &call, 1, 0, 0, NULL, NULL, 0, NULL, NULL);
+         pan_kmod_kbase_csf_submit(queue->kbase_group, &call, 1, 0, NULL, 0, NULL, NULL, 0, NULL, NULL);
       if (!seq || !pan_kmod_kbase_csf_wait(queue->kbase_group, seq, INT64_MAX) ||
           pan_kmod_kbase_csf_group_faulted(queue->kbase_group))
          return panvk_errorf(dev->vk.physical, VK_ERROR_INITIALIZATION_FAILED,
@@ -1573,7 +1573,8 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
    if (queue->kbase_lost || pan_kmod_kbase_csf_group_faulted(queue->kbase_group))
       return vk_queue_set_lost(&queue->vk, "kbase: the queue group faulted");
 
-   uint64_t wait_seq = 0;
+   uint64_t wait_seqs[32];
+   unsigned nr_wait_seqs = 0;
    if (vk_submit->wait_count) {
       uint32_t waits[vk_submit->wait_count];
       for (uint32_t i = 0; i < vk_submit->wait_count; i++)
@@ -1599,7 +1600,7 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
 
       /* Signaled by our own earlier submissions: the rings wait for them on the GPU. */
       if (!pan_kmod_kbase_sync_csf_wait_seq(waits, vk_submit->wait_count, queue->kbase_group,
-                                            &wait_seq))
+                                            wait_seqs, ARRAY_SIZE(wait_seqs), &nr_wait_seqs))
          dev->vk.sync->wait(dev->vk.sync, waits, vk_submit->wait_count, INT64_MAX,
                             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
    }
@@ -1697,7 +1698,7 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
       active_mask ? active_mask : BITFIELD_MASK(PANVK_SUBQUEUE_COUNT);
    const uint64_t seq =
       pan_kmod_kbase_csf_submit(queue->kbase_group, calls, nr_calls,
-                                submit_mask, wait_seq, prior_waits,
+                                submit_mask, wait_seqs, nr_wait_seqs, prior_waits,
                                 signals, vk_submit->signal_count,
                                 panvk_kbase_csf_done, queue);
    if (calls != stack_calls)
