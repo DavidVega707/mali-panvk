@@ -41,6 +41,7 @@
 #include "drm-uapi/drm.h"
 #include "drm-uapi/panthor_drm.h"
 #include "util/macros.h"
+#include "util/os_file.h"
 #include "util/os_mman.h"
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
@@ -156,6 +157,8 @@ union kbase_ioctl_mem_import {
 /* What a SAME_VA import reports back instead of SAME_VA: gpu_va is a cookie to mmap. Measured,
  * the returned flags are 0x500f for a request of 0x200f. */
 #define BASE_MEM_NEED_MMAP       (1ull << 14)
+/* A dma-buf shared with other devices: kbase maps it inner shareable. */
+#define BASE_MEM_IMPORT_SHARED   (1ull << 18)
 
 /* kbase reserves low mmap page offsets for special handles. */
 #define BASE_MEM_MAP_TRACKING_HANDLE (3ull << 12)
@@ -1125,6 +1128,8 @@ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
          mesa_loge("kbase: releasing the anchor at %p failed (err=%d)", kbase_bo->anchor, errno);
 
    }
+   if (kbase_bo->placeable)
+      close(kbase_bo->dmabuf_fd);
 
    if (kbase_bo->dmabuf_fd >= 0)
       close(kbase_bo->dmabuf_fd);
@@ -1174,10 +1179,11 @@ kbase_kmod_bo_wait(struct pan_kmod_bo *bo, int64_t timeout_ns, bool for_read_onl
    return false;
 }
 
-/* Called with dev->handle_to_bo.lock held. kbase has no handle namespace a dma-buf maps back
- * to, so every import is a new BO, registered under a handle of ours. */
-static struct pan_kmod_bo *
-kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
+/* Imports a dma-buf of at least size bytes and takes the anchor mapping, whose address is the
+ * GPU VA. Returns NULL on failure. */
+static void *
+kbase_import_dmabuf(struct pan_kmod_dev *dev, int fd, uint64_t size, bool own,
+                    uint64_t *pages_out)
 {
    struct kbase_kmod_dev *kbase_dev = container_of(dev, struct kbase_kmod_dev, base);
 
@@ -1202,7 +1208,6 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
    uint64_t pages = 0;
    if (!kbase_import_dmabuf_into_bo(dev, bo, fd, size, 0, false, &pages)) {
       mesa_loge("kbase: MEM_IMPORT of dma-buf fd %d failed (err=%d)", fd, errno);
-      pan_kmod_dev_free(dev, bo);
       return NULL;
    }
 
@@ -1562,6 +1567,19 @@ struct ks_sync_merge_data {
    uint32_t pad;
 };
 #define KS_SYNC_IOC_MERGE _IOWR('>', 3, struct ks_sync_merge_data)
+
+/* Called with ks_lock held. A CSF submission gets no sync file when it is submitted: the KCPU
+ * fence behind one costs two ioctls and a kernel fence, and most signals are only ever waited on
+ * by the same group, on the GPU. Make one when something has to leave as a sync file. Lock order
+ * is ks_lock, then the CSF lock; the completion thread signals without holding the latter. */
+static void
+ks_lazy_fence(struct ks_obj *o)
+{
+   if (o->state != KS_SUBMITTED || o->fd >= 0 || !o->csf_group)
+      return;
+   o->fd = pan_kmod_kbase_csf_fence_fd((struct pan_kmod_kbase_csf_group *)o->csf_group,
+                                       o->csf_seq);
+}
 
 int
 pan_kmod_kbase_sync_merged_fd(const uint32_t *handles, unsigned count)
@@ -1988,22 +2006,33 @@ static_assert(sizeof(struct kbase_jd_atom) == 48, "base_jd_atom_v2 up to renderp
  *    seq_nr-first atom was then read 8 bytes off (Galaxy Tab A11, Helio G99): the event echoed
  *    the jc as udata[0], every atom number read as 0, and the second atom of a submit waited
  *    forever in JOB_SUBMIT for "atom 0" to be free. 48 (the old v2 layout) is refused there.
- * Which one a kernel uses is measured once per context (kbase_probe_atom_layout). */
+ * Huawei's kbase (Kirin 990, HarmonyOS 4.2, JM UAPI 11.38) refuses 64 bytes with EINVAL and takes
+ * 72: seq_nr first, then the v2 fields and a longer tail (mali-panvk PR 21, measured on a P40
+ * Pro). Which one a kernel uses is measured once per context (kbase_probe_atom_layout). */
 enum kbase_atom_layout {
    KBASE_ATOM_SEQ_NR_FIRST = 0,
    KBASE_ATOM_V2_FRAME_NR,
+   KBASE_ATOM_SEQ_NR_72,
 };
-#define KBASE_ATOM_STRIDE 64
+#define KBASE_ATOM_STRIDE     64
+#define KBASE_ATOM_STRIDE_MAX 72
+
+static unsigned
+kbase_atom_stride(enum kbase_atom_layout layout)
+{
+   return layout == KBASE_ATOM_SEQ_NR_72 ? 72 : KBASE_ATOM_STRIDE;
+}
 
 static void
 kbase_pack_atoms(enum kbase_atom_layout layout, const struct kbase_jd_atom *in, unsigned n,
                  uint8_t *out)
 {
-   memset(out, 0, (size_t)n * KBASE_ATOM_STRIDE);
+   const unsigned stride = kbase_atom_stride(layout);
+   memset(out, 0, (size_t)n * stride);
    for (unsigned i = 0; i < n; i++) {
       /* seq_nr stays 0: the kernel only uses it for its own tracing. */
-      uint8_t *dst = out + (size_t)i * KBASE_ATOM_STRIDE;
-      memcpy(layout == KBASE_ATOM_SEQ_NR_FIRST ? dst + 8 : dst, &in[i], sizeof(in[i]));
+      uint8_t *dst = out + (size_t)i * stride;
+      memcpy(layout == KBASE_ATOM_V2_FRAME_NR ? dst : dst + 8, &in[i], sizeof(in[i]));
    }
 }
 
@@ -2069,12 +2098,33 @@ kbase_probe_atom_layout(int fd)
       .atom_number = 1,
       /* core_req 0: BASE_JD_REQ_DEP, an atom that only orders others. */
    };
-   uint8_t packed[KBASE_ATOM_STRIDE];
+   uint8_t packed[KBASE_ATOM_STRIDE_MAX];
    kbase_pack_atoms(KBASE_ATOM_SEQ_NR_FIRST, &a, 1, packed);
    struct kbase_ioctl_job_submit req = {
       .addr = (uintptr_t)packed, .nr_atoms = 1, .stride = KBASE_ATOM_STRIDE};
    if (pan_kmod_ioctl(fd, KBASE_IOCTL_JOB_SUBMIT, &req)) {
-      mesa_logw("kbase: atom layout probe refused (err=%d), assuming seq_nr first", errno);
+      const int err = errno;
+      /* Refused: try Huawei's 72 bytes, and keep them only if the event echoes the tag. */
+      kbase_pack_atoms(KBASE_ATOM_SEQ_NR_72, &a, 1, packed);
+      req.stride = kbase_atom_stride(KBASE_ATOM_SEQ_NR_72);
+      if (pan_kmod_ioctl(fd, KBASE_IOCTL_JOB_SUBMIT, &req)) {
+         mesa_logw("kbase: atom layout probe refused (err=%d, 72 bytes err=%d), assuming seq_nr "
+                   "first", err, errno);
+         return KBASE_ATOM_SEQ_NR_FIRST;
+      }
+      for (unsigned tries = 0; tries < 20; tries++) {
+         struct pollfd pfd = {.fd = fd, .events = POLLIN};
+         if (poll(&pfd, 1, 50) <= 0)
+            continue;
+         struct kbase_jd_event ev[4];
+         const ssize_t n = read(fd, ev, sizeof(ev));
+         for (ssize_t i = 0; n > 0 && i < n / (ssize_t)sizeof(ev[0]); i++) {
+            if (ev[i].event_code == KBASE_JD_EVENT_DONE && ev[i].udata[0] == KBASE_ATOM_PROBE_TAG)
+               return KBASE_ATOM_SEQ_NR_72;
+         }
+      }
+      mesa_logw("kbase: 64-byte atoms refused (err=%d) and no event for 72, assuming seq_nr first",
+                err);
       return KBASE_ATOM_SEQ_NR_FIRST;
    }
 
@@ -2385,12 +2435,12 @@ pan_kmod_kbase_submit_async(struct pan_kmod_dev *dev, const struct pan_kmod_kbas
       kbase_add_order_dep(f, track[1]);
    }
 
-   uint8_t packed[(PAN_KMOD_KBASE_MAX_ATOMS + 1) * KBASE_ATOM_STRIDE];
+   uint8_t packed[(PAN_KMOD_KBASE_MAX_ATOMS + 1) * KBASE_ATOM_STRIDE_MAX];
    kbase_pack_atoms(kdev->atom_layout, jd, need, packed);
    struct kbase_ioctl_job_submit req = {
       .addr = (uintptr_t)packed,
       .nr_atoms = need,
-      .stride = KBASE_ATOM_STRIDE,
+      .stride = kbase_atom_stride(kdev->atom_layout),
    };
 
    if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_JOB_SUBMIT, &req)) {
@@ -2723,6 +2773,13 @@ struct kbase_ioctl_cs_tiler_heap_term {
    _IOWR(KBASE_IOCTL_TYPE, 51, struct kbase_ioctl_cs_get_glb_iface)
 #define KBASE_IOCTL_CS_QUEUE_GROUP_CREATE                                                         \
    _IOWR(KBASE_IOCTL_TYPE, 58, union kbase_ioctl_cs_queue_group_create)
+/* Older kbase takes a prefix of the same struct: UAPI 1.9 to 1.20 the first 40 bytes (no padding
+ * array; a reserved word, later dvs_buf, at 32), UAPI 1.6 to 1.8 the first 32 at number 42. The
+ * kernel dispatches on the size in the command, so a layout it does not know is ENOTTY. */
+#define KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_40                                                      \
+   _IOC(_IOC_READ | _IOC_WRITE, KBASE_IOCTL_TYPE, 58, 40)
+#define KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6                                                     \
+   _IOC(_IOC_READ | _IOC_WRITE, KBASE_IOCTL_TYPE, 42, 32)
 
 /* BASE_CSF_NOTIFICATION_*: what a read() of the context's fd returns, 64 bytes each. */
 #define KBASE_CSF_NOTIFICATION_SIZE              64
@@ -2925,6 +2982,10 @@ kbase_csf_dev_init(struct kbase_kmod_dev *kdev)
    pthread_cond_init(&c->cond, &attr);
    pthread_condattr_destroy(&attr);
    list_inithead(&c->groups);
+   /* Wakes the completion thread when work arrives, and to stop. Without it the thread still
+    * works, at its polling intervals. */
+   c->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+   c->flush_every_call = debug_get_bool_option("KBASE_CSF_FLUSH_EVERY_CALL", false);
    kdev->csfq = c;
    return true;
 }
@@ -2966,6 +3027,11 @@ kbase_csf_dev_finish(struct kbase_kmod_dev *kdev)
    c->thread_started = false;
    pthread_cond_broadcast(&c->cond);
    pthread_mutex_unlock(&c->lock);
+   if (c->wake_fd >= 0) {
+      const uint64_t one = 1;
+      ASSERTED ssize_t wr = write(c->wake_fd, &one, sizeof(one));
+      (void)wr;
+   }
    if (started)
       pthread_join(c->thread, NULL);
    pthread_mutex_lock(&c->lock);
@@ -3454,6 +3520,14 @@ pan_kmod_kbase_csf_group_destroy(struct pan_kmod_kbase_csf_group *g)
       free(s->heap_signals);
    }
    pthread_mutex_unlock(&c->lock);
+
+   /* A sync object still naming the group would make its sync file from freed rings. */
+   pthread_mutex_lock(&ks_lock);
+   for (uint32_t i = 0; i < ks_cap; i++) {
+      if (ks_objs[i].csf_group == g)
+         ks_objs[i].csf_group = NULL;
+   }
+   pthread_mutex_unlock(&ks_lock);
 
    struct kbase_ioctl_cs_queue_group_term t = {.group_handle = g->handle};
    pan_kmod_ioctl(kdev->base.fd, KBASE_IOCTL_CS_QUEUE_GROUP_TERMINATE, &t);

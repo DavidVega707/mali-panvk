@@ -1897,6 +1897,19 @@ uvec4 astc_from_bc23(uvec4 blk, bool bc3)
       astc_order(b);
       return astc_pack(b);
    }
+   if (amin == amax) {
+      /* One alpha value: no second plane, so 8-bit endpoints and the colours exact. */
+      b.mode = 0x042;
+      b.dual = 0;
+      b.ep_range = 256;
+      b.w = uvec2(0u);
+      for (int t = 0; t < 16; t++)
+         astc_w_set(b, t, int((0x2130u >> (4u * ((idx >> uint(2 * t)) & 3u))) & 15u));
+      b.e0 = ivec4(e0, amin);
+      b.e1 = ivec4(e1, amin);
+      astc_order(b);
+      return astc_pack(b);
+   }
    for (int c = 0; c < 3; c++) {
       b.e0[c] = astc_ep_near(48, e0[c]);
       b.e1[c] = astc_ep_near(48, e1[c]);
@@ -2876,6 +2889,15 @@ void main()
    /* BC7 -> BC3: same shape, no endpoint search. See bc_bc3_encode(). */
    bc7_decode_block(blk);
    imageStore(o_img, ivec3(c0.x >> 2, c0.y >> 2, c0.z), bc_bc3_encode());
+#elif defined(BC_OUT_UNORM8) && defined(BC_TABLES_BUFFER)
+   /* BC7 -> RGBA8 (PanVK): decoded texels as they are, no 16-entry array on the way. */
+   bc7_decode_block(blk);
+   for (int t = 0; t < 16; t++) {
+      const int lx = t & 3, ly = t >> 2;
+      if (bx * 4 + lx >= pc.extent_x || by * 4 + ly >= pc.extent_y)
+         continue;
+      imageStore(o_img, ivec3(c0.x + lx, c0.y + ly, c0.z), vec4(bc_px_get(t)) / 255.0);
+   }
 #elif defined(BC_OUT_F16) || defined(BC_OUT_RG11B10)
    if (pc.format == BC_FMT_BC6H_UF16 || pc.format == BC_FMT_BC6H_SF16) {
       bc6h_decode_store(blk, pc.format == BC_FMT_BC6H_SF16, c0, bx, by);

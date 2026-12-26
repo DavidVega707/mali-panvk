@@ -56,10 +56,7 @@ panvk_queue_prepare_batch(struct panvk_device *dev, struct panvk_cmd_buffer *cmd
          memcpy(batch->tiler.heap_desc.cpu, &batch->tiler.heap_templ,
                 sizeof(batch->tiler.heap_templ));
 
-         struct mali_tiler_context_packed *ctxs = batch->tiler.ctx_descs.cpu;
-
-         for (uint32_t i = 0; i < batch->fb.layer_count; i++)
-            memcpy(&ctxs[i], &batch->tiler.ctx_templ, sizeof(*ctxs));
+         panvk_jm_fill_tiler_ctxs(batch, batch->fb.layer_count);
       }
 
       /* We don't keep track of BO <-> job relationship, so let's just flush the
@@ -106,7 +103,11 @@ struct panvk_kbase_done {
 };
 
 /* On the kmod's event thread, when every atom of the submission has reported. The command
- * buffers cannot have been reset or freed yet: they are pending until the signals below. */
+ * buffers cannot have been reset or freed yet: they are pending until the signals below.
+ *
+ * A job fault is logged, not turned into a lost device: kbase keeps the context usable, and
+ * the known faulting cases (CTS clipping with adjacency, ...) would otherwise end the process,
+ * as would a game's one bad draw. Only work the kernel refused loses the queue (kbase_failed). */
 static void
 panvk_kbase_submit_done(void *data, bool ok)
 {
@@ -171,15 +172,19 @@ panvk_queue_submit_kbase_chain(struct panvk_gpu_queue *queue, struct vk_queue_su
       signals[i] = d->signals[i] = vk_sync_as_drm_syncobj(submit->signals[i].sync)->syncobj;
    }
 
+   uint64_t last_seq = 0;
    for (uint32_t j = 0; j < nr_cmdbufs; ++j) {
       d->cmdbufs[j] = refresh && j == 0 ? refresh
                       : container_of(submit->command_buffers[j - (refresh ? 1 : 0)],
                                      struct panvk_cmd_buffer, vk);
-      /* Its batches are reset below if they ran before, which must not happen under a GPU still
-       * running the previous submission of it (simultaneous use). */
-      if (d->cmdbufs[j]->kbase_seq)
-         pan_kmod_kbase_wait_seq(dev->kmod.dev, d->cmdbufs[j]->kbase_seq);
+      last_seq = MAX2(last_seq, d->cmdbufs[j]->kbase_seq);
    }
+
+   /* Their batches are reset below if they ran before, which must not happen under a GPU still
+    * running a previous submission of them (simultaneous use). Waiting for the newest sequence
+    * drains every older one too. */
+   if (last_seq)
+      pan_kmod_kbase_wait_seq(dev->kmod.dev, last_seq);
 
    /* A wait the GPU has to keep (the CPU waited only for it to be submitted, see
     * gpu_queue_submit): it covers the fragment atoms unless its second scope is fragment-only. */
@@ -271,21 +276,24 @@ panvk_queue_submit_kbase_chain(struct panvk_gpu_queue *queue, struct vk_queue_su
    }
 
    /* Before submitting: the completion may run before submit_async even returns. */
-   pan_kmod_kbase_sync_submitted(signals, nr_signals);
+   if (nr_signals)
+      pan_kmod_kbase_sync_submitted(signals, nr_signals);
 
    int fence = -1;
    const uint64_t seq = pan_kmod_kbase_submit_async(
       dev->kmod.dev, atoms, nr_atoms, nr_signals ? &fence : NULL, panvk_kbase_submit_done, d);
-   if (refresh)
-      panvk_per_arch(bc_emu_refresh_end)(dev, refresh, NULL, seq);
    if (!seq) {
       /* Chunks sent ahead may still use these command buffers: let them finish, then signal
        * anyway so nothing waits forever on work that was never sent. The queue is lost. */
       pan_kmod_kbase_wait_seq(dev->kmod.dev, 0);
       p_atomic_set(&queue->kbase_failed, 1);
       panvk_kbase_submit_done(d, false);
+      if (refresh)
+         panvk_per_arch(bc_emu_refresh_end)(dev, refresh, NULL, 0);
       return;
    }
+   if (refresh)
+      panvk_per_arch(bc_emu_refresh_end)(dev, refresh, NULL, seq);
 
    pan_kmod_kbase_sync_attach_fd(signals, nr_signals, fence);
    if (fence >= 0)
@@ -653,6 +661,8 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
          panvk_queue_submit_batch(queue, cmdbuf, batch, bos, nr_bos, in_fences,
                                   nr_in_fences);
 
+         if (panvk_per_arch(gpu_queue_check_status)(vk_queue) != VK_SUCCESS)
+            return VK_ERROR_DEVICE_LOST;
          panvk_signal_event_syncobjs(queue, batch);
       }
    }

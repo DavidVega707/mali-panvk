@@ -237,6 +237,9 @@ bc_emu_variant(const struct panvk_physical_device *pdev, VkFormat format)
       return PANVK_BC_EMU_UNORM8;
    case VK_FORMAT_R16G16B16A16_SFLOAT:
       return PANVK_BC_EMU_F16;
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+      return PANVK_BC_EMU_UNORM8;
    default:
       /* BC3 planes come from BC4 (byte shuffle) or BC7 (decode and re-encode). */
       return format == VK_FORMAT_BC4_UNORM_BLOCK ? PANVK_BC_EMU_U32X4 : PANVK_BC_EMU_BC3;

@@ -34,6 +34,7 @@ panvk_bo_pool_init(struct panvk_bo_pool *bo_pool)
 {
    memset(bo_pool, 0, sizeof(*bo_pool));
    list_inithead(&bo_pool->free_bos);
+   bo_pool->retained = 0;
 }
 
 void panvk_bo_pool_init_shared(struct panvk_bo_pool *bo_pool, uint64_t max_size);

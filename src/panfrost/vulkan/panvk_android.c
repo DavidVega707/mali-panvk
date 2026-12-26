@@ -14,6 +14,8 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <string.h>
+#include <sys/system_properties.h>
 #include <unistd.h>
 
 #include "util/log.h"
@@ -420,6 +422,26 @@ panvk_android_is_kbase(VkDevice device)
    struct panvk_physical_device *phys_dev = to_panvk_physical_device(dev->vk.physical);
    return pan_kmod_dev_is_kbase(phys_dev->kmod.dev);
 }
+
+/*
+ * HiSilicon's gralloc (Kirin 990, HarmonyOS 4.2) still returns a compressed scanout buffer with
+ * NO_AFBC + composer usage, and the display came out corrupted; asking for CPU read as well gives
+ * a linear one (mali-panvk PR 21, measured on a P40 Pro). Kept to Kirin: the CPU read usage costs
+ * elsewhere.
+ */
+static bool
+panvk_android_needs_cpu_read_scanout(VkDevice device)
+{
+   static int kirin = -1;
+   if (kirin < 0) {
+      char hw[PROP_VALUE_MAX] = {0};
+      kirin = __system_property_get("ro.hardware", hw) > 0 && strncmp(hw, "kirin", 5) == 0;
+   }
+   return kirin && panvk_android_is_kbase(device);
+}
+
+/* GRALLOC_USAGE_SW_READ_RARELY and GRALLOC1_CONSUMER_USAGE_CPU_READ: the same bit. */
+#define PANVK_GRALLOC_USAGE_CPU_READ (1u << 1)
 
 VKAPI_ATTR VkResult VKAPI_CALL
 panvk_GetSwapchainGrallocUsageANDROID(VkDevice device, VkFormat format,

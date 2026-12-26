@@ -16,8 +16,16 @@
 
 #include "panvk_cmd_pool.h"
 #include "panvk_descriptor_set.h"
+#include "panvk_image.h"
 #include "panvk_macros.h"
+#include "panvk_sampler.h"
 #include "panvk_shader.h"
+
+/* A pushed combined image sampler expands into one texture descriptor per
+ * plane plus its sampler descriptors, so MAX_PUSH_DESCS bindings can need
+ * more than MAX_PUSH_DESCS descriptor slots. */
+#define PANVK_MAX_PUSH_DESC_SLOTS                                             \
+   (MAX_PUSH_DESCS * (PANVK_MAX_PLANES + PANVK_MAX_DESCS_PER_SAMPLER))
 
 #include "vk_alloc.h"
 #include "vk_command_buffer.h"
