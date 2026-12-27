@@ -440,7 +440,7 @@ pan_mod_afrc_init_slice_layout(
        * the resource width to get the size. */
       if (!layout_constraints->strict) {
          slayout->tiled_or_linear.row_stride_B = pan_afrc_row_stride(
-            props->format, props->modifier, mip_extent_px.width);
+            props->format, props->modifier, aligned_extent_px.width);
       }
    } else {
       /* Align levels to cache-line as a performance improvement for
@@ -449,7 +449,7 @@ pan_mod_afrc_init_slice_layout(
          layout_constraints ? layout_constraints->offset_B : 0, align_mask + 1);
       slayout->tiled_or_linear.row_stride_B =
          ALIGN_POT(pan_afrc_row_stride(props->format, props->modifier,
-                                       mip_extent_px.width),
+                                       aligned_extent_px.width),
                    align_mask + 1);
    }
 
@@ -494,6 +494,12 @@ pan_mod_u_tiled_get_format_caps(const struct pan_kmod_dev_props *dprops,
           PAN_MOD_FORMAT_CAP_STORAGE_IMAGE |
           PAN_MOD_FORMAT_CAP_DEPTH_STENCIL |
           PAN_MOD_FORMAT_CAP_DEPTH_STENCIL_INTERLEAVED |
+          /* v10+ has the 64K interleaved layout, one contiguous piece per
+           * sparse block. */
+          (PAN_ARCH < 10 && util_is_power_of_two_nonzero(
+                               util_format_get_blocksize(format))
+              ? PAN_MOD_FORMAT_CAP_SPARSE_MAP
+              : 0) |
           PAN_MOD_FORMAT_CAP_HOST_COPY;
 }
 
@@ -612,6 +618,15 @@ pan_mod_u_tiled_init_slice_layout(
          (tile_extent_el.width / util_format_get_blockwidth(props->format)) *
          (tile_extent_el.height / util_format_get_blockheight(props->format)) *
          pan_format_get_plane_blocksize(props->format, plane_idx);
+   }
+
+   if (layout_constraints && layout_constraints->sparse_blocks) {
+      const struct pan_image_block_size block_el =
+         pan_interleaved_64k_tile_size_el(props->format);
+
+      mip_extent_el.width = ALIGN_POT(mip_extent_el.width, block_el.width);
+      mip_extent_el.height = ALIGN_POT(mip_extent_el.height, block_el.height);
+      align_mask = MAX2(align_mask, 4095);
    }
 
    if (use_explicit_layout) {

@@ -15,6 +15,7 @@
 #include "vk_drm_syncobj.h"
 #include "vk_log.h"
 #include "vk_queue.h"
+#include "vk_sync.h"
 
 struct panvk_async_bind_sync_ops {
    struct pan_kmod_sync_op *all;
@@ -223,9 +224,12 @@ can_merge_map_ops(struct pan_kmod_vm_op a, struct pan_kmod_vm_op b,
 
 static int
 panvk_async_bind_sparse_memory_bind(
-   struct panvk_async_bind *submit,
+   struct panvk_async_bind *submit, struct panvk_sparse_range *range,
    VkDeviceAddress resource_va, const VkSparseMemoryBind *in)
 {
+   if (range)
+      return panvk_sparse_range_bind(range, in);
+
    VK_FROM_HANDLE(panvk_device_memory, mem, in->memory);
    struct pan_kmod_vm_op op = {
       .type = PAN_KMOD_VM_OP_TYPE_MAP,
@@ -270,39 +274,27 @@ struct panvk_sparse_block_memory_bind {
    VkDeviceSize mem_offset;
 };
 
+/* The bind of the first contiguous piece of a block, see
+ * panvk_image_sparse_rows(). */
 static VkSparseMemoryBind
-image_to_mem_bind(const struct panvk_image *image,
+image_to_mem_bind(const struct panvk_image *image, uint32_t rows,
                   const struct panvk_sparse_block_memory_bind *in)
 {
    const struct panvk_image_plane *plane = &image->planes[in->plane_index];
+   const VkExtent3D block =
+      panvk_get_sparse_block_desc(image->vk.image_type, image->vk.format)
+         .extent;
 
-   /* Previously, sparse residency was implemented using block U-interleaved
-    * (https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/37483).
-    * Interleaved 64k offers better map and unmap performance (at most one bind
-    * op per tile, as opposed to 4 to 16 with U-interleaved), and no worse
-    * access performance.
-    *
-    * Note that interleaved 64k is not a thing on pre-v10 hardware. If at any
-    * point there's a desire for sparse residency on pre-v10 hardware, resurrect
-    * the code linked above.
-    */
-   assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_ARM_INTERLEAVED_64K);
+   assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_ARM_INTERLEAVED_64K ||
+          image->vk.drm_format_mod ==
+             DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED);
 
-   struct pan_image_block_size tile_extent_el =
-      pan_interleaved_64k_tile_size_el(vk_format_to_pipe_format(image->vk.format));
-   struct pan_image_block_size tile_extent_px = {
-      tile_extent_el.width * vk_format_get_blockwidth(image->vk.format),
-      tile_extent_el.height * vk_format_get_blockheight(image->vk.format),
-   };
    VkOffset3D offset_tiles = {
-      in->offset.x / tile_extent_px.width,
-      in->offset.y / tile_extent_px.height,
+      in->offset.x / block.width,
+      in->offset.y / block.height,
       in->offset.z,
    };
-   assert(in->extent.width == tile_extent_px.width &&
-          in->extent.height == tile_extent_px.height &&
-          in->extent.depth == 1);
-   uint32_t tile_size_B = 65536;
+   uint32_t piece_size_B = 65536 / rows;
 
    assert(image->vk.image_type != VK_IMAGE_TYPE_3D || in->layer == 0);
 
@@ -313,17 +305,42 @@ image_to_mem_bind(const struct panvk_image *image,
          in->layer * plane->plane.layout.array_stride_B +
          slayout->offset_B +
          offset_tiles.z * slayout->tiled_or_linear.surface_stride_B +
-         offset_tiles.y * slayout->tiled_or_linear.row_stride_B +
-         offset_tiles.x * tile_size_B,
-      .size = tile_size_B,
+         (uint64_t)offset_tiles.y * rows *
+            slayout->tiled_or_linear.row_stride_B +
+         (uint64_t)offset_tiles.x * piece_size_B,
+      .size = piece_size_B,
       .memory = in->mem,
       .memoryOffset = in->mem_offset,
    };
 }
 
 static int
-panvk_async_bind_do(struct panvk_async_bind *submit,
-                           const struct vk_queue_submit *vk_submit)
+bind_image_memory(struct panvk_device *dev, struct panvk_async_bind *submit,
+                  struct panvk_image *image, const VkSparseMemoryBind *bind)
+{
+   int ret = panvk_async_bind_sparse_memory_bind(
+      submit, image->sparse.range, image->sparse.device_address, bind);
+
+   return ret || !image->bc_sparse ? ret : panvk_sparse_bind_bc(dev, image, bind);
+}
+
+static int
+flush_image_binds(struct panvk_device *dev, struct panvk_image *image)
+{
+   if (!image->sparse.range)
+      return 0;
+
+   int ret = panvk_sparse_range_flush(dev, image->sparse.range);
+
+   return ret || !image->bc_sparse
+             ? ret
+             : panvk_sparse_range_flush(
+                  dev, panvk_image_from_handle(image->bc_shadow)->sparse.range);
+}
+
+static int
+panvk_async_bind_do(struct panvk_device *dev, struct panvk_async_bind *submit,
+                    const struct vk_queue_submit *vk_submit)
 {
    int ret;
 
@@ -335,28 +352,34 @@ panvk_async_bind_do(struct panvk_async_bind *submit,
       for (uint32_t j = 0; j < vk_submit->buffer_binds[i].bindCount; j++) {
          const VkSparseMemoryBind *mbind = &vk_submit->buffer_binds[i].pBinds[j];
 
-         ret = panvk_async_bind_sparse_memory_bind(submit, resource_va,
-                                                          mbind);
+         ret = panvk_async_bind_sparse_memory_bind(submit, buf->sparse,
+                                                   resource_va, mbind);
          if (ret)
             return ret;
       }
+
+      ret = buf->sparse ? panvk_sparse_range_flush(dev, buf->sparse) : 0;
+      if (ret)
+         return ret;
    }
    for (uint32_t i = 0; i < vk_submit->image_opaque_bind_count; i++) {
       VK_FROM_HANDLE(panvk_image, image,
                      vk_submit->image_opaque_binds[i].image);
       assert(image->vk.create_flags & VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR);
-      uint64_t resource_va = image->sparse.device_address;
 
       for (uint32_t j = 0; j < vk_submit->image_opaque_binds[i].bindCount;
            j++) {
          const VkSparseMemoryBind *mbind =
             &vk_submit->image_opaque_binds[i].pBinds[j];
 
-         ret = panvk_async_bind_sparse_memory_bind(submit, resource_va,
-                                                          mbind);
+         ret = bind_image_memory(dev, submit, image, mbind);
          if (ret)
             return ret;
       }
+
+      ret = flush_image_binds(dev, image);
+      if (ret)
+         return ret;
    }
    for (uint32_t i = 0; i < vk_submit->image_bind_count; i++) {
       VK_FROM_HANDLE(panvk_image, image, vk_submit->image_binds[i].image);
@@ -364,10 +387,15 @@ panvk_async_bind_do(struct panvk_async_bind *submit,
       assert(image->vk.create_flags & VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR);
 
       struct panvk_sparse_block_desc sblock = panvk_get_sparse_block_desc(image->vk.image_type, image->vk.format);
+      const uint32_t rows = panvk_image_sparse_rows(image);
 
       for (uint32_t j = 0; j < vk_submit->image_binds[i].bindCount; j++) {
          const VkSparseImageMemoryBind *ibind =
             &vk_submit->image_binds[i].pBinds[j];
+         const uint64_t row_stride_B =
+            image->planes[0]
+               .plane.layout.slices[ibind->subresource.mipLevel]
+               .tiled_or_linear.row_stride_B;
 
          VkOffset3D max = {
             ibind->offset.x + ibind->extent.width,
@@ -392,20 +420,56 @@ panvk_async_bind_do(struct panvk_async_bind *submit,
                  bind.offset.y < max.y; bind.offset.y += sblock.extent.height) {
                for (bind.offset.x = ibind->offset.x;
                     bind.offset.x < max.x; bind.offset.x += sblock.extent.width) {
-                  VkSparseMemoryBind mbind = image_to_mem_bind(image, &bind);
+                  VkSparseMemoryBind mbind =
+                     image_to_mem_bind(image, rows, &bind);
 
-                  ret = panvk_async_bind_sparse_memory_bind(
-                     submit, image->sparse.device_address, &mbind);
-                  if (ret)
-                     return ret;
+                  for (uint32_t row = 0; row < rows; row++) {
+                     ret = bind_image_memory(dev, submit, image, &mbind);
+                     if (ret)
+                        return ret;
+                     mbind.resourceOffset += row_stride_B;
+                     mbind.memoryOffset += mbind.size;
+                  }
                   bind.mem_offset += sblock.size_B;
                }
             }
          }
       }
+
+      ret = flush_image_binds(dev, image);
+      if (ret)
+         return ret;
    }
 
-   return panvk_async_bind_process_signals(submit);
+   return 0;
+}
+
+/* kbase has neither a bind ioctl nor a way to run one after a GPU job, so this
+ * waits here. Only work that waits for the signals is held up. */
+static VkResult
+panvk_queue_bind_kbase(struct panvk_device *dev, struct vk_queue *vk_queue,
+                       const struct vk_queue_submit *vk_submit)
+{
+   if (vk_submit->wait_count) {
+      VkResult result =
+         vk_sync_wait_many(&dev->vk, vk_submit->wait_count, vk_submit->waits,
+                           VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      if (result != VK_SUCCESS)
+         return vk_queue_set_lost(vk_queue, "sparse bind: wait failed");
+   }
+
+   int ret = panvk_async_bind_do(dev, NULL, vk_submit);
+   if (ret)
+      return vk_queue_set_lost(vk_queue, "sparse bind: %s", strerror(-ret));
+
+   for (uint32_t i = 0; i < vk_submit->signal_count; i++) {
+      VkResult result = vk_sync_signal(&dev->vk, vk_submit->signals[i].sync,
+                                       vk_submit->signals[i].signal_value);
+      if (result != VK_SUCCESS)
+         return vk_queue_set_lost(vk_queue, "sparse bind: signal failed");
+   }
+
+   return VK_SUCCESS;
 }
 
 VkResult
@@ -413,12 +477,20 @@ panvk_queue_vm_bind(struct vk_queue *vk_queue,
                     struct vk_queue_submit *vk_submit, uint32_t syncobj_handle)
 {
    struct panvk_device *device = to_panvk_device(vk_queue->base.device);
+   struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(device->vk.physical);
+
+   if (phys_dev->kbase_node_path[0])
+      return panvk_queue_bind_kbase(device, vk_queue, vk_submit);
+
    struct panvk_async_bind submit;
    VkResult result = VK_SUCCESS;
 
    panvk_async_bind_init(&submit, device, syncobj_handle, vk_submit);
 
-   int ret = panvk_async_bind_do(&submit, vk_submit);
+   int ret = panvk_async_bind_do(device, &submit, vk_submit);
+   if (!ret)
+      ret = panvk_async_bind_process_signals(&submit);
    if (ret)
       result = vk_queue_set_lost(vk_queue, "GROUP_SUBMIT: %m");
 

@@ -9,10 +9,13 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <stdlib.h>
+
 #include "panvk_device.h"
 #include "panvk_image.h"
 #include "panvk_sampler.h"
 #include "panvk_shader.h"
+#include "panvk_v7_knobs.h"
 
 #include "vk_format.h"
 #include "vk_graphics_state.h"
@@ -22,6 +25,7 @@
 #include "vk_ycbcr_conversion.h"
 
 #include "util/bitset.h"
+#include "util/u_dynarray.h"
 #include "pan_nir.h"
 
 #if PAN_ARCH >= 9
@@ -105,6 +109,7 @@ struct lower_desc_info {
    uint32_t dyn_bufs_start;
    struct lower_desc_map dyn_bufs;
    uint32_t num_varying_attr_descs;
+   bool sparse_probes;
 #endif
 };
 
@@ -117,6 +122,10 @@ struct lower_desc_ctx {
    bool null_descriptor_support;
    nir_address_format ubo_addr_format;
    nir_address_format ssbo_addr_format;
+#if PAN_ARCH < 9
+   /* PANVK_DIRECT_TEX/SAMPLER (jm-v7 050). */
+   uint32_t direct_mask;
+#endif
 };
 
 static nir_address_format
@@ -206,8 +215,10 @@ shader_desc_idx(uint32_t set, uint32_t binding,
       return pan_res_handle(set + 1, bind_layout->desc_idx + subdesc_idx);
    }
 
-   /* On Bifrost, the SSBO descriptors are read directly from the set. */
-   if (PAN_ARCH < 9 && bind_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+   /* On Bifrost, the SSBO descriptors are read directly from the set, and so
+    * are the bindless (update-after-bind and mutable) ones. */
+   if (PAN_ARCH < 9 && (bind_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+                        panvk_binding_is_bindless(bind_layout)))
       return bind_layout->desc_idx;
 
    struct desc_id src = {
@@ -311,7 +322,8 @@ shader_ssbo_table(nir_builder *b, unsigned set, unsigned binding,
       &set_layout->bindings[binding];
 
    assert(bind_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
-          bind_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC);
+          bind_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
+          bind_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT);
    bool is_dyn = bind_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
 
    if (!is_dyn)
@@ -365,7 +377,12 @@ build_res_index(nir_builder *b, uint32_t set, uint32_t binding,
       bind_layout->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK
          ? 1
          : bind_layout->desc_count;
-   nir_address_format addr_fmt = addr_format_for_type(bind_layout->type, ctx);
+   /* A mutable binding takes the format of the access (jm-v7 050: v6/v7
+    * mutable bindings hold no UBOs, the UBO and SSBO formats differ). */
+   nir_address_format addr_fmt =
+      bind_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT
+         ? addr_format
+         : addr_format_for_type(bind_layout->type, ctx);
    uint32_t desc_idx = shader_desc_idx(set, binding, NO_SUBDESC, 0, ctx);
 
    switch (addr_fmt) {
@@ -575,6 +592,14 @@ get_resource_deref_binding(nir_deref_instr *deref, uint32_t *set,
    *binding = var->data.binding;
 }
 
+#if PAN_ARCH < 9
+static bool
+panvk_v7_desc_reorder(void)
+{
+   return panvk_v7_knob_desc_reorder();
+}
+#endif
+
 static nir_def *
 load_resource_deref_desc(nir_builder *b, nir_deref_instr *deref,
                          VkDescriptorType subdesc_type, unsigned desc_offset,
@@ -600,6 +625,9 @@ load_resource_deref_desc(nir_builder *b, nir_deref_instr *deref,
    unsigned subdesc_idx = get_subdesc_idx(bind_layout, index_imm, subdesc);
 
    assert(index_ssa == NULL || index_imm == 0);
+#if PAN_ARCH < 9
+   const bool const_index = index_ssa == NULL;
+#endif
    if (index_ssa == NULL)
       index_ssa = nir_imm_int(b, index_imm);
 
@@ -620,9 +648,22 @@ load_resource_deref_desc(nir_builder *b, nir_deref_instr *deref,
 
    unsigned desc_align = 1 << (ffs(PANVK_DESCRIPTOR_SIZE + desc_offset) - 1);
 
+   /* jm-v7 086: descriptor set memory does not change while a shader runs,
+    * so a load at a constant offset (a descriptor of a bound set, valid even
+    * when hoisted) can be CSE'd and hoisted. Without this every
+    * robustImageAccess2 image access (jm-v7 048) and every textureSize /
+    * imageSize re-read the descriptor from memory, one more clause each
+    * (PanProbe robust_image_access2 bench: 16 loads, +199 instructions,
+    * 75 vs 28 clauses). Dynamic indices stay pinned: a hoisted load could
+    * leave the array. PANVK_V7_DESC_REORDER=0 restores the old loads.
+    */
+   enum gl_access_qualifier access = 0;
+   if (const_index && panvk_v7_desc_reorder())
+      access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
+
    return nir_load_global(b, num_components, bit_size,
                           nir_iadd(b, set_base_addr, nir_u2u64(b, set_offset)),
-                          .align_mul = desc_align);
+                          .align_mul = desc_align, .access = access);
 #else
    /* note that user sets start from index 1 */
    return nir_load_ubo(
@@ -666,8 +707,9 @@ load_tex_size(nir_builder *b, nir_deref_instr *deref, enum glsl_sampler_dim dim,
       loaded_size = nir_iadd_imm(b, nir_u2u32(b, tex_sz), 1);
    }
 
-   /* TODO/Bifrost: Null descriptors */
-   assert(PAN_ARCH < 9 && !ctx->null_descriptor_support);
+   /* Bifrost null descriptors are a 1x1 image (panvk_device::null_descs),
+    * so a query through one reports that image, not zero.
+    */
 
    return loaded_size;
 }
@@ -736,8 +778,9 @@ load_tex_levels(nir_builder *b, nir_deref_instr *deref,
    nir_def *lod_count = nir_iand_imm(b, nir_ushr_imm(b, tex_word2, 16), 0x1f);
    nir_def *loaded_levels = nir_iadd_imm(b, lod_count, 1);
 
-   /* TODO/Bifrost: Null descriptors */
-   assert(PAN_ARCH < 9 && !ctx->null_descriptor_support);
+   /* Bifrost null descriptors are a 1x1 image (panvk_device::null_descs),
+    * so a query through one reports that image, not zero.
+    */
 
    return loaded_levels;
 }
@@ -754,8 +797,9 @@ load_tex_samples(nir_builder *b, nir_deref_instr *deref,
    nir_def *sample_count = nir_iand_imm(b, nir_ushr_imm(b, tex_word3, 13), 0x7);
    nir_def *loaded_samples = nir_ishl(b, nir_imm_int(b, 1), sample_count);
 
-   /* TODO/Bifrost: Null descriptors */
-   assert(PAN_ARCH < 9 && !ctx->null_descriptor_support);
+   /* Bifrost null descriptors are a 1x1 image (panvk_device::null_descs),
+    * so a query through one reports that image, not zero.
+    */
 
    return loaded_samples;
 }
@@ -779,6 +823,320 @@ load_img_samples(nir_builder *b, nir_deref_instr *deref,
    sample_count = nir_iand_imm(b, nir_ushr_imm(b, sample_count, 7),
                                BITFIELD_MASK(3));
    return nir_ishl(b, one, sample_count);
+}
+
+/* Bindless descriptors on v6/v7 (jm-v7 050), see panvk_binding_is_bindless().
+ */
+static bool
+is_bindless_deref(nir_deref_instr *deref, const struct lower_desc_ctx *ctx)
+{
+   uint32_t set, binding, index_imm, max_idx;
+   nir_def *index_ssa;
+   get_resource_deref_binding(deref, &set, &binding, &index_imm, &index_ssa,
+                              &max_idx);
+   return panvk_binding_is_bindless(get_binding_layout(set, binding, ctx));
+}
+
+#define load_desc_sysval_entry(__b, __bitsz, __name, __idx)                   \
+   ((__b)->shader->info.stage == MESA_SHADER_COMPUTE                         \
+       ? load_sysval_entry(__b, compute, __bitsz, __name, __idx)             \
+       : load_sysval_entry(__b, graphics, __bitsz, __name, __idx))
+
+#define load_desc_sysval(__b, __bitsz, __name)                                \
+   ((__b)->shader->info.stage == MESA_SHADER_COMPUTE                         \
+       ? load_sysval(__b, compute, __bitsz, __name)                          \
+       : load_sysval(__b, graphics, __bitsz, __name))
+
+/* Index of a texture or sampler in the direct table: the set's first
+ * descriptor relative to the direct base, plus the descriptor index in the
+ * set (the set memory stride, not the copy table one).
+ */
+static nir_def *
+build_direct_index(nir_builder *b, nir_deref_instr *deref,
+                   struct panvk_subdesc_info subdesc,
+                   const struct lower_desc_ctx *ctx)
+{
+   uint32_t set, binding, index_imm, max_idx;
+   nir_def *index_ssa;
+   get_resource_deref_binding(deref, &set, &binding, &index_imm, &index_ssa,
+                              &max_idx);
+
+   const struct panvk_descriptor_set_binding_layout *bind_layout =
+      get_binding_layout(set, binding, ctx);
+   uint32_t stride = panvk_get_desc_stride(bind_layout);
+   uint32_t first = bind_layout->desc_idx +
+                    get_subdesc_idx(bind_layout, index_imm, subdesc) + index_imm * stride;
+
+   nir_def *idx = nir_iadd_imm(
+      b, load_desc_sysval_entry(b, 32, desc.direct_idx, nir_imm_int(b, set)),
+      first);
+   if (index_ssa != NULL)
+      idx = nir_iadd(b, idx, nir_imul_imm(b, index_ssa, stride));
+
+   return idx;
+}
+
+struct bindless_texel {
+   nir_def *addr;
+   nir_def *fmt;
+   nir_def *in_bounds;
+};
+
+static nir_def *
+load_bindless_desc(nir_builder *b, nir_deref_instr *deref, unsigned offset,
+                   const struct lower_desc_ctx *ctx)
+{
+   return load_resource_deref_desc(b, deref, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                   offset, 4, 32, ctx);
+}
+
+/* MALI_ATTRIBUTE_BUFFER::pointer, shr(6) in bits 6..55. */
+static nir_def *
+bindless_desc_pointer(nir_builder *b, nir_def *words)
+{
+   return nir_pack_64_2x32_split(
+      b, nir_iand_imm(b, nir_channel(b, words, 0), ~BITFIELD_MASK(6)),
+      nir_iand_imm(b, nir_channel(b, words, 1), BITFIELD_MASK(24)));
+}
+
+/* Texel buffer: {ATTRIBUTE_BUFFER, ATTRIBUTE, pad}, see
+ * pan_buffer_texture_emit(). */
+static void
+build_bindless_buf_texel(nir_builder *b, nir_deref_instr *deref, nir_def *x,
+                         const struct lower_desc_ctx *ctx,
+                         struct bindless_texel *t)
+{
+   nir_def *buf = load_bindless_desc(b, deref, 0, ctx);
+   nir_def *attr = load_bindless_desc(b, deref, 16, ctx);
+   nir_def *base = bindless_desc_pointer(b, buf);
+   nir_def *stride = nir_channel(b, buf, 2);
+   nir_def *size = nir_channel(b, buf, 3);
+   nir_def *offset = nir_channel(b, attr, 1);
+
+   nir_def *width;
+   if (panvk_v7_knob_texel_width()) {
+      /* jm-v7 116: the element count, written by write_buffer_view_desc()
+       * into the descriptor's first pad word (0 for null and unwritten
+       * descriptors). Saves the Bifrost software udiv on every access.
+       */
+      width = nir_channel(b, attr, 2);
+   } else {
+      nir_def *avail = nir_bcsel(b, nir_uge(b, size, offset),
+                                 nir_isub(b, size, offset), nir_imm_int(b, 0));
+      width = nir_udiv(b, avail, nir_umax(b, stride, nir_imm_int(b, 1)));
+   }
+
+   t->fmt = nir_ushr_imm(b, nir_channel(b, attr, 0), 10);
+   t->in_bounds = nir_ult(b, x, width);
+   t->addr = nir_iadd(b, base,
+                      nir_u2u64(b, nir_iadd(b, offset, nir_imul(b, x, stride))));
+}
+
+/* Spread the 4 low bits of v to the even bits. */
+static nir_def *
+spread4(nir_builder *b, nir_def *v)
+{
+   nir_def *r = nir_iand_imm(b, v, 1);
+   for (unsigned i = 1; i < 4; i++)
+      r = nir_ior(b, r, nir_ishl_imm(b, nir_iand_imm(b, v, 1 << i), i));
+   return r;
+}
+
+/* Storage image: {ATTRIBUTE_BUFFER, ATTRIBUTE_BUFFER_CONTINUATION_3D}, see
+ * prepare_attr_buf_descs(). Linear or 16x16 u-interleaved
+ * (pan_access_tiled_image_unaligned()). */
+static void
+build_bindless_img_texel(nir_builder *b, nir_deref_instr *deref,
+                         enum glsl_sampler_dim dim, bool is_array,
+                         nir_def *coords, const struct lower_desc_ctx *ctx,
+                         struct bindless_texel *t)
+{
+   nir_def *buf = load_bindless_desc(b, deref, 0, ctx);
+   nir_def *cont = load_bindless_desc(b, deref, 16, ctx);
+   nir_def *base = bindless_desc_pointer(b, buf);
+   nir_def *w2 = nir_channel(b, buf, 2);
+   nir_def *blk = nir_iand_imm(b, w2, BITFIELD_MASK(7));
+   nir_def *interleaved =
+      nir_ieq_imm(b, nir_iand_imm(b, nir_channel(b, buf, 0), BITFIELD_MASK(6)),
+                  MALI_ATTRIBUTE_TYPE_3D_INTERLEAVED);
+   nir_def *width = nir_iadd_imm(b, nir_ushr_imm(b, nir_channel(b, cont, 0), 16), 1);
+   nir_def *height = nir_iadd_imm(
+      b, nir_iand_imm(b, nir_channel(b, cont, 1), BITFIELD_MASK(16)), 1);
+   nir_def *depth = nir_iadd_imm(b, nir_ushr_imm(b, nir_channel(b, cont, 1), 16), 1);
+   nir_def *row = nir_channel(b, cont, 2);
+   nir_def *slice = nir_channel(b, cont, 3);
+
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *x = nir_channel(b, coords, 0);
+   nir_def *y = zero, *z = zero;
+   switch (dim) {
+   case GLSL_SAMPLER_DIM_1D:
+      if (is_array)
+         z = nir_channel(b, coords, 1);
+      break;
+   case GLSL_SAMPLER_DIM_2D:
+   case GLSL_SAMPLER_DIM_RECT:
+      y = nir_channel(b, coords, 1);
+      if (is_array)
+         z = nir_channel(b, coords, 2);
+      break;
+   default:
+      /* 3D, cube (z = layer * 6 + face) and multisampled (lowered to 3D by
+       * pan_nir_lower_image_ms()). */
+      y = nir_channel(b, coords, 1);
+      z = nir_channel(b, coords, 2);
+      break;
+   }
+
+   t->fmt = nir_ushr_imm(b, w2, 10);
+   t->in_bounds = nir_iand(b, nir_ult(b, x, width),
+                           nir_iand(b, nir_ult(b, y, height),
+                                    nir_ult(b, z, depth)));
+
+   nir_def *lin = nir_iadd(b, nir_imul(b, x, blk), nir_imul(b, y, row));
+   nir_def *in_tile =
+      nir_ixor(b, nir_imul_imm(b, spread4(b, y), 3), spread4(b, x));
+   nir_def *tiled = nir_iadd(
+      b, nir_imul(b, nir_ushr_imm(b, y, 4), row),
+      nir_imul(b, nir_iadd(b, nir_ishl_imm(b, nir_ushr_imm(b, x, 4), 8), in_tile),
+               blk));
+   nir_def *off = nir_iadd(b, nir_bcsel(b, interleaved, tiled, lin),
+                           nir_imul(b, z, slice));
+   t->addr = nir_iadd(b, base, nir_u2u64(b, off));
+}
+
+static uint32_t
+bindless_reg_fmt(nir_alu_type type)
+{
+   switch (type) {
+   case nir_type_float16:
+      return MALI_REGISTER_FILE_FORMAT_F16;
+   case nir_type_int32:
+      return MALI_REGISTER_FILE_FORMAT_I32;
+   case nir_type_uint32:
+      return MALI_REGISTER_FILE_FORMAT_U32;
+   case nir_type_int16:
+      return MALI_REGISTER_FILE_FORMAT_I16;
+   case nir_type_uint16:
+      return MALI_REGISTER_FILE_FORMAT_U16;
+   default:
+      return MALI_REGISTER_FILE_FORMAT_F32;
+   }
+}
+
+/* MALI_INTERNAL_CONVERSION: LD_CVT/ST_CVT take the register format from it.
+ */
+static nir_def *
+bindless_icd(nir_builder *b, nir_def *fmt, nir_alu_type type)
+{
+   return nir_ior_imm(b, fmt, bindless_reg_fmt(type) << 24);
+}
+
+/* Out of bounds loads read the zeroed page through the view format, which
+ * gives the robustImageAccess2 (0, 0, 0, 0 or 1) without knowing the
+ * format; null descriptors are out of bounds or zero-swizzled.
+ */
+static nir_def *
+bindless_load(nir_builder *b, struct bindless_texel *t, unsigned num_comps,
+              unsigned bit_size, nir_alu_type dest_type)
+{
+   nir_def *addr = nir_bcsel(b, t->in_bounds, t->addr,
+                             load_desc_sysval(b, 64, desc.zero_addr));
+
+   if (bit_size == 64) {
+      nir_def *v = nir_load_global(b, 1, 64, addr, .align_mul = 8);
+      nir_def *comps[4] = {v, nir_imm_int64(b, 0), nir_imm_int64(b, 0),
+                           nir_imm_int64(b, 1)};
+      return nir_vec(b, comps, num_comps);
+   }
+
+   return nir_load_global_cvt_pan(b, num_comps, bit_size, addr,
+                                  bindless_icd(b, t->fmt, dest_type),
+                                  .dest_type = dest_type);
+}
+
+static bool
+lower_bindless_img_intrinsic(nir_builder *b, nir_intrinsic_instr *intr,
+                             const struct lower_desc_ctx *ctx)
+{
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+   const bool is_array = nir_intrinsic_image_array(intr);
+   nir_def *coords = intr->src[1].ssa;
+   struct bindless_texel t;
+
+   if (dim == GLSL_SAMPLER_DIM_BUF)
+      build_bindless_buf_texel(b, deref, nir_channel(b, coords, 0), ctx, &t);
+   else
+      build_bindless_img_texel(b, deref, dim, is_array, coords, ctx, &t);
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load: {
+      nir_def *res = bindless_load(b, &t, intr->def.num_components,
+                                   intr->def.bit_size,
+                                   nir_intrinsic_dest_type(intr));
+      nir_def_replace(&intr->def, res);
+      return true;
+   }
+
+   case nir_intrinsic_image_deref_store: {
+      nir_def *data = intr->src[3].ssa;
+      /* nir_shader_gather_info() does not count store_global_cvt_pan. */
+      b->shader->info.writes_memory = true;
+      nir_push_if(b, t.in_bounds);
+      if (data->bit_size == 64) {
+         nir_store_global(b, nir_channel(b, data, 0), t.addr, .align_mul = 8);
+      } else {
+         nir_alu_type src_type = nir_intrinsic_src_type(intr);
+         nir_store_global_cvt_pan(
+            b, data, t.addr, bindless_icd(b, t.fmt, src_type),
+            .src_type = data->bit_size == 32 ? 32 : src_type);
+      }
+      nir_pop_if(b, NULL);
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap: {
+      const unsigned bit_size = intr->def.bit_size;
+      nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+      /* jm-v7 081: before the if, so the phi leads the merge block. */
+      nir_def *zero = nir_imm_intN_t(b, 0, bit_size);
+      nir_push_if(b, t.in_bounds);
+      nir_def *res;
+      if (intr->intrinsic == nir_intrinsic_image_deref_atomic_swap)
+         res = nir_global_atomic_swap(b, bit_size, t.addr, intr->src[3].ssa,
+                                      intr->src[4].ssa, .atomic_op = op);
+      else
+         res = nir_global_atomic(b, bit_size, t.addr, intr->src[3].ssa,
+                                 .atomic_op = op);
+      nir_pop_if(b, NULL);
+      res = nir_if_phi(b, res, zero);
+      nir_def_replace(&intr->def, res);
+      return true;
+   }
+
+   default:
+      UNREACHABLE("Unsupported bindless image op");
+   }
+}
+
+/* texelFetch on a bindless uniform texel buffer. */
+static void
+lower_bindless_txf_buf(nir_builder *b, nir_tex_instr *tex,
+                       nir_deref_instr *deref,
+                       const struct lower_desc_ctx *ctx)
+{
+   int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   assert(coord_idx >= 0 && tex->op == nir_texop_txf);
+   nir_def *x = nir_channel(b, tex->src[coord_idx].src.ssa, 0);
+   struct bindless_texel t;
+
+   build_bindless_buf_texel(b, deref, x, ctx, &t);
+   nir_def *res = bindless_load(b, &t, tex->def.num_components,
+                                tex->def.bit_size, tex->dest_type);
+   nir_def_replace(&tex->def, res);
 }
 #endif /* PAN_ARCH < 9 */
 
@@ -931,11 +1289,71 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, const struct lower_desc_ctx *ctx)
       nir_def_replace(&tex->def, res);
       return true;
    }
+
+   /* The hardware clamps the first component of a LOD query to the range of
+    * the sampler only, not to the levels of the view.
+    */
+   if (tex->op == nir_texop_lod) {
+      int tex_src_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+      assert(tex_src_idx >= 0);
+      nir_deref_instr *deref = nir_src_as_deref(tex->src[tex_src_idx].src);
+      nir_def *levels = load_tex_levels(b, deref, tex->sampler_dim, ctx);
+      nir_def *max_lod = nir_u2f32(b, nir_iadd_imm(b, levels, -1));
+
+      b->cursor = nir_after_instr(&tex->instr);
+      nir_def *lod = nir_fmin(b, nir_channel(b, &tex->def, 0), max_lod);
+      nir_def *res = nir_vec2(b, lod, nir_channel(b, &tex->def, 1));
+      nir_def_rewrite_uses_after(&tex->def, res);
+      b->cursor = nir_before_instr(&tex->instr);
+      progress = true;
+   }
+#endif
+
+#if PAN_ARCH < 9
+   {
+      int idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+      if (idx >= 0 && tex->sampler_dim == GLSL_SAMPLER_DIM_BUF) {
+         nir_deref_instr *deref = nir_src_as_deref(tex->src[idx].src);
+         if (is_bindless_deref(deref, ctx)) {
+            lower_bindless_txf_buf(b, tex, deref, ctx);
+            return true;
+         }
+      }
+   }
 #endif
 
    uint32_t plane = 0;
    int sampler_src_idx =
       nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+#if PAN_ARCH < 9
+   if (sampler_src_idx >= 0 && (ctx->direct_mask & PANVK_DIRECT_SAMPLER)) {
+      nir_def *plane_ssa = nir_steal_tex_src(tex, nir_tex_src_plane);
+      plane = plane_ssa ? nir_src_as_uint(nir_src_for_ssa(plane_ssa)) : 0;
+
+      sampler_src_idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+      nir_deref_instr *deref = nir_src_as_deref(tex->src[sampler_src_idx].src);
+      nir_tex_instr_remove_src(tex, sampler_src_idx);
+
+      uint32_t set, binding, index_imm, max_idx;
+      nir_def *index_ssa;
+      get_resource_deref_binding(deref, &set, &binding, &index_imm, &index_ssa,
+                                 &max_idx);
+      struct panvk_subdesc_info subdesc = get_sampler_subdesc_info(
+         get_binding_layout(set, binding, ctx)->type, plane);
+
+      tex->sampler_index = 0;
+      nir_tex_instr_add_src(tex, nir_tex_src_sampler_offset,
+                            build_direct_index(b, deref, subdesc, ctx));
+      progress = true;
+   } else if (sampler_src_idx < 0 &&
+              (ctx->direct_mask & PANVK_DIRECT_SAMPLER)) {
+      /* Samplerless ops still need a valid sampler. */
+      tex->sampler_index = 0;
+      nir_tex_instr_add_src(tex, nir_tex_src_sampler_offset,
+                            load_desc_sysval(b, 32, desc.dummy_sampler_idx));
+      progress = true;
+   } else
+#endif
    if (sampler_src_idx >= 0) {
       nir_def *plane_ssa = nir_steal_tex_src(tex, nir_tex_src_plane);
       plane =
@@ -982,6 +1400,25 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, const struct lower_desc_ctx *ctx)
    }
 
    int tex_src_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+#if PAN_ARCH < 9
+   if (tex_src_idx >= 0 && tex->sampler_dim != GLSL_SAMPLER_DIM_BUF &&
+       (ctx->direct_mask & PANVK_DIRECT_TEX)) {
+      nir_deref_instr *deref = nir_src_as_deref(tex->src[tex_src_idx].src);
+      nir_tex_instr_remove_src(tex, tex_src_idx);
+
+      uint32_t set, binding, index_imm, max_idx;
+      nir_def *index_ssa;
+      get_resource_deref_binding(deref, &set, &binding, &index_imm, &index_ssa,
+                                 &max_idx);
+      struct panvk_subdesc_info subdesc = get_tex_subdesc_info(
+         get_binding_layout(set, binding, ctx)->type, plane);
+
+      tex->texture_index = 0;
+      nir_tex_instr_add_src(tex, nir_tex_src_texture_offset,
+                            build_direct_index(b, deref, subdesc, ctx));
+      return true;
+   }
+#endif
    if (tex_src_idx >= 0) {
       nir_deref_instr *deref = nir_src_as_deref(tex->src[tex_src_idx].src);
       nir_tex_instr_remove_src(tex, tex_src_idx);
@@ -1057,6 +1494,22 @@ lower_img_intrinsic(nir_builder *b, nir_intrinsic_instr *intr,
    nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
 
 #if PAN_ARCH < 9
+   /* jm-v7 101: the 22-bit hardware format of a storage image or texel
+    * buffer, read from the set. Images pack it above the texel stride in
+    * word 2 (panvk_vX_image_view.c), texel buffers have it in their
+    * ATTRIBUTE word (word 4, bits 10..31).
+    */
+   if (intr->intrinsic == nir_intrinsic_image_deref_format) {
+      const bool buf = nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF;
+      nir_def *w = load_resource_deref_desc(
+         b, deref,
+         buf ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+             : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         buf ? 16 : 8, 1, 32, ctx);
+      nir_def_replace(&intr->def, nir_ushr_imm(b, w, 10));
+      return true;
+   }
+
    if (intr->intrinsic == nir_intrinsic_image_deref_size ||
        intr->intrinsic == nir_intrinsic_image_deref_samples) {
       const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
@@ -1078,12 +1531,235 @@ lower_img_intrinsic(nir_builder *b, nir_intrinsic_instr *intr,
       nir_def_replace(&intr->def, res);
       return true;
    }
+
+   if (is_bindless_deref(deref, ctx))
+      return lower_bindless_img_intrinsic(b, intr, ctx);
 #endif
 
    nir_rewrite_image_intrinsic(intr, get_img_index(b, deref, ctx),
                                nir_image_intrinsic_type_default);
 
    return true;
+}
+
+/* Residency codes are 1 for resident and 0 otherwise. */
+
+/* Whether an address is in an unbound tile: load from the RESIDENT view of the
+ * arena, which is zero where a resource is bound. An address outside of the
+ * arena loads itself, as the access next to it does. That is cheaper than a
+ * branch. */
+nir_def *
+panvk_per_arch(nir_sparse_unbound)(nir_builder *b, nir_def *addr)
+{
+   nir_def *arena = load_sysval(b, common, 32, sparse_arena);
+   nir_def *slice_hi = nir_channel(b, arena, 1);
+   nir_def *lo = nir_unpack_64_2x32_split_x(b, addr);
+   nir_def *hi = nir_unpack_64_2x32_split_y(b, addr);
+   nir_def *in_read_slice =
+      nir_ult(b, nir_isub(b, hi, nir_channel(b, arena, 0)), slice_hi);
+   nir_def *probe_hi =
+      nir_bcsel(b, in_read_slice,
+                nir_iadd(b, hi, nir_ishl_imm(b, slice_hi, 1)), hi);
+   nir_def *word = nir_load_global(
+      b, 1, 32, nir_pack_64_2x32_split(b, nir_iand_imm(b, lo, ~3u), probe_hi),
+      .align_mul = 4);
+
+   return nir_iand(b, in_read_slice, nir_ine_imm(b, word, 0));
+}
+
+static nir_def *
+build_address_residency(nir_builder *b, nir_def *addr)
+{
+   return nir_b2i32(b,
+                    nir_inot(b, panvk_per_arch(nir_sparse_unbound)(b, addr)));
+}
+
+/* The deref sources of tex are still there. */
+static nir_def *
+build_tex_residency(nir_builder *b, nir_tex_instr *tex,
+                    const struct lower_desc_ctx *ctx)
+{
+   nir_deref_instr *deref = nir_src_as_deref(
+      tex->src[nir_tex_instr_src_index(tex, nir_tex_src_texture_deref)].src);
+
+#if PAN_ARCH >= 9
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF) {
+      nir_def *index =
+         tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src.ssa;
+      nir_def *addr = nir_lea_buf_pan(b, get_img_index(b, deref, ctx),
+                                      nir_channel(b, index, 0));
+      return build_address_residency(b, nir_pack_64_2x32(b, addr));
+   }
+#endif
+
+#if PAN_ARCH >= 9
+   nir_def *probe_idx = nir_ushr_imm(
+      b,
+      load_resource_deref_desc(b, deref, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 28, 1,
+                               32, ctx),
+      16);
+#else
+   /* The descriptor has no free bits: the probe descriptor is right in front
+    * of the payload it points to, see prepare_sparse_probe(). */
+   nir_def *payload = load_resource_deref_desc(
+      b, deref, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16, 2, 32, ctx);
+   nir_def *probe_idx =
+      nir_ior(b, nir_ushr_imm(b, nir_channel(b, payload, 0), 5),
+              nir_ishl_imm(b, nir_channel(b, payload, 1), 27));
+   static_assert(PANVK_DESCRIPTOR_SIZE == 32, "shifts above");
+#endif
+
+   /* The same access on the probe descriptor. The red channel is zero if every
+    * texel with a weight is resident. */
+   nir_tex_instr *probe =
+      nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+   probe->is_sparse = false;
+   probe->is_shadow = false;
+   probe->is_new_style_shadow = false;
+   probe->dest_type = nir_type_float32;
+   probe->component = 0;
+   probe->def.num_components = 4;
+   probe->def.bit_size = 32;
+   nir_builder_instr_insert(b, &probe->instr);
+   int comparator = nir_tex_instr_src_index(probe, nir_tex_src_comparator);
+   if (comparator >= 0)
+      nir_tex_instr_remove_src(probe, comparator);
+
+   lower_tex(b, probe, ctx);
+   b->cursor = nir_before_instr(&probe->instr);
+#if PAN_ARCH >= 9
+   nir_src_rewrite(
+      &probe->src[nir_tex_instr_src_index(probe, nir_tex_src_texture_handle)].src,
+      pan_nir_res_handle(b, PANVK_SPARSE_RES_TABLE, 0, probe_idx));
+#else
+   /* scan_direct_tex_access() gave the shader the direct table. */
+   nir_src_rewrite(
+      &probe->src[nir_tex_instr_src_index(probe, nir_tex_src_texture_offset)].src,
+      nir_iadd(b, load_sysval(b, common, 32, sparse_probe_bias), probe_idx));
+#endif
+
+   b->cursor = nir_after_instr(&probe->instr);
+   nir_def *absent = nir_fneu_imm(b, nir_channel(b, &probe->def, 0), 0.0);
+   for (uint32_t i = 1; tex->op == nir_texop_tg4 && i < 4; i++) {
+      absent = nir_ior(
+         b, absent, nir_fneu_imm(b, nir_channel(b, &probe->def, i), 0.0));
+   }
+   return nir_b2i32(b, nir_inot(b, absent));
+}
+
+/* Replace a vector whose last channel is the residency code by one without. */
+static void
+split_residency_code(nir_builder *b, nir_def *def, nir_def *code)
+{
+   const uint32_t data_comps = def->num_components - 1;
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+
+   b->cursor = nir_after_def(def);
+   def->num_components = data_comps;
+   for (uint32_t i = 0; i < data_comps; i++)
+      comps[i] = nir_channel(b, def, i);
+   comps[data_comps] = nir_u2uN(b, code, def->bit_size);
+   nir_def_rewrite_uses_after(def, nir_vec(b, comps, data_comps + 1));
+}
+
+#if PAN_ARCH < 9
+/* Loads that are not a texture access use the address computations of bindless
+ * descriptors: the address is needed anyway, and they check the bounds. */
+static void
+lower_sparse_texel_load(nir_builder *b, nir_def *def, nir_alu_type dest_type,
+                        struct bindless_texel *t)
+{
+   const uint32_t data_comps = def->num_components - 1;
+   nir_def *data = bindless_load(b, t, data_comps, def->bit_size, dest_type);
+   nir_def *code = build_address_residency(
+      b, nir_bcsel(b, t->in_bounds, t->addr,
+                   load_desc_sysval(b, 64, desc.zero_addr)));
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+
+   for (uint32_t i = 0; i < data_comps; i++)
+      comps[i] = nir_channel(b, data, i);
+   comps[data_comps] = nir_u2uN(b, code, def->bit_size);
+   nir_def_replace(def, nir_vec(b, comps, data_comps + 1));
+}
+#endif
+
+static bool
+lower_sparse_tex(nir_builder *b, nir_tex_instr *tex,
+                 const struct lower_desc_ctx *ctx)
+{
+   b->cursor = nir_before_instr(&tex->instr);
+
+#if PAN_ARCH < 9
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF) {
+      nir_deref_instr *deref = nir_src_as_deref(
+         tex->src[nir_tex_instr_src_index(tex, nir_tex_src_texture_deref)].src);
+      nir_def *index =
+         tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src.ssa;
+      struct bindless_texel t;
+
+      build_bindless_buf_texel(b, deref, nir_channel(b, index, 0), ctx, &t);
+      lower_sparse_texel_load(b, &tex->def, tex->dest_type, &t);
+      return true;
+   }
+#endif
+
+   nir_def *code = build_tex_residency(b, tex, ctx);
+
+   tex->is_sparse = false;
+   split_residency_code(b, &tex->def, code);
+   return lower_tex(b, tex, ctx);
+}
+
+static bool
+lower_sparse_intrinsic(nir_builder *b, nir_intrinsic_instr *intr,
+                       struct lower_desc_ctx *ctx)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_is_sparse_texels_resident:
+      nir_def_replace(&intr->def, nir_ine_imm(b, intr->src[0].ssa, 0));
+      return true;
+
+   case nir_intrinsic_sparse_residency_code_and:
+      nir_def_replace(&intr->def,
+                      nir_iand(b, intr->src[0].ssa, intr->src[1].ssa));
+      return true;
+
+   case nir_intrinsic_image_deref_sparse_load: {
+#if PAN_ARCH < 9
+      const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+      nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      nir_def *coords = intr->src[1].ssa;
+      struct bindless_texel t;
+
+      if (dim == GLSL_SAMPLER_DIM_BUF)
+         build_bindless_buf_texel(b, deref, nir_channel(b, coords, 0), ctx, &t);
+      else
+         build_bindless_img_texel(b, deref, dim, nir_intrinsic_image_array(intr),
+                                  coords, ctx, &t);
+      lower_sparse_texel_load(b, &intr->def, nir_intrinsic_dest_type(intr), &t);
+      return true;
+#else
+      nir_def *addr = nir_image_texel_address(
+         b, 64,
+         get_img_index(b, nir_src_as_deref(intr->src[0]), ctx),
+         intr->src[1].ssa, intr->src[2].ssa,
+         .image_dim = nir_intrinsic_image_dim(intr),
+         .image_array = nir_intrinsic_image_array(intr),
+         .format = nir_intrinsic_format(intr));
+      nir_def *code = build_address_residency(b, addr);
+
+      intr->intrinsic = nir_intrinsic_image_deref_load;
+      intr->num_components--;
+      split_residency_code(b, &intr->def, code);
+      return lower_img_intrinsic(b, intr, ctx);
+#endif
+   }
+
+   default:
+      UNREACHABLE("not a sparse intrinsic");
+   }
 }
 
 static bool
@@ -1131,7 +1807,14 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr,
    case nir_intrinsic_image_deref_atomic_swap:
    case nir_intrinsic_image_deref_size:
    case nir_intrinsic_image_deref_samples:
+#if PAN_ARCH < 9
+   case nir_intrinsic_image_deref_format:
+#endif
       return lower_img_intrinsic(b, intr, ctx);
+   case nir_intrinsic_image_deref_sparse_load:
+   case nir_intrinsic_is_sparse_texels_resident:
+   case nir_intrinsic_sparse_residency_code_and:
+      return lower_sparse_intrinsic(b, intr, ctx);
    default:
       return false;
    }
@@ -1144,6 +1827,8 @@ lower_descriptors_instr(nir_builder *b, nir_instr *instr, void *data)
 
    switch (instr->type) {
    case nir_instr_type_tex:
+      if (nir_instr_as_tex(instr)->is_sparse)
+         return lower_sparse_tex(b, nir_instr_as_tex(instr), ctx);
       return lower_tex(b, nir_instr_as_tex(instr), ctx);
    case nir_instr_type_intrinsic:
       return lower_intrinsic(b, nir_instr_as_intrinsic(instr), ctx);
@@ -1172,9 +1857,10 @@ record_binding(struct lower_desc_ctx *ctx, unsigned set, unsigned binding,
       return;
 
    /* SSBOs are accessed directly from the sets, no need to record accesses
-    * to such resources. */
+    * to such resources. Same for bindless bindings (jm-v7 050). */
    if (PAN_ARCH < 9 &&
-       binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+       (binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+        panvk_binding_is_bindless(binding_layout)))
       return;
 
    struct desc_id src = {
@@ -1292,7 +1978,7 @@ create_copy_table(nir_shader *nir, struct lower_desc_ctx *ctx)
    switch (nir->info.stage) {
    case MESA_SHADER_VERTEX:
       /* Dummy sampler comes after the vertex attributes. */
-      dummy_sampler_idx = 16;
+      dummy_sampler_idx = MAX_VS_ATTRIBS;
       break;
    case MESA_SHADER_TESS_CTRL:
    case MESA_SHADER_TESS_EVAL:
@@ -1387,7 +2073,12 @@ collect_tex_desc_access(nir_builder *b, nir_tex_instr *tex,
       struct panvk_subdesc_info subdesc =
          get_sampler_subdesc_info(binding_layout->type, plane);
 
-      record_binding(ctx, set, binding, subdesc, max_idx);
+#if PAN_ARCH < 9
+      if (ctx->direct_mask & PANVK_DIRECT_SAMPLER)
+         ctx->desc_info.used_set_mask |= BITFIELD_BIT(set);
+      else
+#endif
+         record_binding(ctx, set, binding, subdesc, max_idx);
       recorded = true;
    }
 
@@ -1406,12 +2097,45 @@ collect_tex_desc_access(nir_builder *b, nir_tex_instr *tex,
       struct panvk_subdesc_info subdesc =
          get_tex_subdesc_info(binding_layout->type, plane);
 
-      record_binding(ctx, set, binding, subdesc, max_idx);
+#if PAN_ARCH < 9
+      if ((ctx->direct_mask & PANVK_DIRECT_TEX) &&
+          tex->sampler_dim != GLSL_SAMPLER_DIM_BUF)
+         ctx->desc_info.used_set_mask |= BITFIELD_BIT(set);
+      else
+#endif
+         record_binding(ctx, set, binding, subdesc, max_idx);
       recorded = true;
    }
 
    return recorded;
 }
+
+#if PAN_ARCH < 9
+/* Texture/sampler accesses to bindless bindings switch the whole shader's
+ * texture/sampler table to direct indexing (jm-v7 050). So does residency
+ * feedback, for the probe table (panvk_sparse.h). */
+static bool
+scan_direct_tex_access(nir_builder *b, nir_instr *instr, void *data)
+{
+   struct lower_desc_ctx *ctx = data;
+
+   if (instr->type != nir_instr_type_tex)
+      return false;
+
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   int idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   if (idx >= 0 && tex->sampler_dim != GLSL_SAMPLER_DIM_BUF &&
+       (tex->is_sparse ||
+        is_bindless_deref(nir_src_as_deref(tex->src[idx].src), ctx)))
+      ctx->direct_mask |= PANVK_DIRECT_TEX;
+
+   idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+   if (idx >= 0 && is_bindless_deref(nir_src_as_deref(tex->src[idx].src), ctx))
+      ctx->direct_mask |= PANVK_DIRECT_SAMPLER;
+
+   return false;
+}
+#endif
 
 static bool
 collect_intr_desc_access(nir_builder *b, nir_intrinsic_instr *intrin,
@@ -1432,6 +2156,7 @@ collect_intr_desc_access(nir_builder *b, nir_intrinsic_instr *intrin,
 
    case nir_intrinsic_image_deref_store:
    case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_sparse_load:
    case nir_intrinsic_image_deref_atomic:
    case nir_intrinsic_image_deref_atomic_swap:
    case nir_intrinsic_image_deref_size:
@@ -1457,6 +2182,11 @@ collect_instr_desc_access(nir_builder *b, nir_instr *instr, void *data)
 
    switch (instr->type) {
    case nir_instr_type_tex:
+#if PAN_ARCH >= 9
+      if (nir_instr_as_tex(instr)->is_sparse &&
+          nir_instr_as_tex(instr)->sampler_dim != GLSL_SAMPLER_DIM_BUF)
+         ctx->desc_info.sparse_probes = true;
+#endif
       return collect_tex_desc_access(b, nir_instr_as_tex(instr), ctx);
    case nir_instr_type_intrinsic:
       return collect_intr_desc_access(b, nir_instr_as_intrinsic(instr), ctx);
@@ -1506,6 +2236,9 @@ upload_shader_desc_info(struct panvk_device *dev,
 #endif
 
    desc_info->used_set_mask = lower_info->used_set_mask;
+#if PAN_ARCH >= 9
+   desc_info->sparse_probes = lower_info->sparse_probes;
+#endif
 }
 
 #if PAN_ARCH >= 9
@@ -1548,6 +2281,383 @@ lower_iubs_to_ubo_loads(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
 }
 #endif
 
+
+#if PAN_ARCH < 10
+static nir_def *
+minmax_reduce2(nir_builder *b, nir_def *a, nir_def *c, nir_def *is_min)
+{
+   return nir_bcsel(b, is_min, nir_fmin(b, a, c), nir_fmax(b, a, c));
+}
+
+/* Texture op on the texture and sampler of tex. */
+static nir_def *
+minmax_tex(nir_builder *b, nir_tex_instr *tex, nir_texop op, nir_def *coord,
+           nir_def *lod)
+{
+   const bool sampler = coord != NULL;
+   nir_def *def = nir_build_tex(
+      b, op, .coord = coord, .lod = lod,
+      .texture_deref = nir_get_tex_deref(tex, nir_tex_src_texture_deref),
+      .sampler_deref =
+         sampler ? nir_get_tex_deref(tex, nir_tex_src_sampler_deref) : NULL);
+   nir_tex_instr *new_tex = nir_instr_as_tex(nir_def_instr(def));
+   new_tex->texture_non_uniform = tex->texture_non_uniform;
+   new_tex->sampler_non_uniform = sampler && tex->sampler_non_uniform;
+   return def;
+}
+
+/* Mip level the sampler selects for tex. samp_w12 is the LOD clamp (word 1)
+ * and the LOD bias (word 2) of the SAMPLER descriptor.
+ * shortcut: VK_SAMPLER_MIPMAP_MODE_LINEAR reduces over the nearest mip only,
+ * reduce over both mips when an application needs it.
+ */
+static nir_def *
+minmax_level(nir_builder *b, nir_tex_instr *tex, nir_def *coord,
+             nir_def *samp_w12, nir_def *samp_bias)
+{
+   const unsigned comps = tex->coord_components - tex->is_array;
+   nir_def *lod = nir_get_tex_src(tex, nir_tex_src_lod);
+   nir_def *bias = nir_get_tex_src(tex, nir_tex_src_bias);
+   nir_def *min_lod = nir_get_tex_src(tex, nir_tex_src_min_lod);
+   nir_def *ddx = nir_get_tex_src(tex, nir_tex_src_ddx);
+   nir_def *ddy = nir_get_tex_src(tex, nir_tex_src_ddy);
+
+   if (lod) {
+      lod = nir_fadd(b, nir_f2f32(b, lod), samp_bias);
+   } else if (ddx) {
+      /* Cube gradients are already lowered, see pan_preprocess_nir(). */
+      nir_def *size = nir_i2f32(
+         b, nir_trim_vector(b, minmax_tex(b, tex, nir_texop_txs, NULL, NULL),
+                            comps));
+      ddx = nir_fmul(b, nir_f2f32(b, ddx), size);
+      ddy = nir_fmul(b, nir_f2f32(b, ddy), size);
+      lod = nir_flog2(
+         b, nir_fmax(b, nir_fdot(b, ddx, ddx), nir_fdot(b, ddy, ddy)));
+      lod = nir_fadd(b, nir_fmul_imm(b, lod, 0.5), samp_bias);
+   } else {
+      /* The unclamped LOD, with the sampler bias. A query has no layer. */
+      nir_def *uv = nir_trim_vector(b, coord, comps);
+      lod = minmax_tex(b, tex, nir_texop_lod, coord, NULL);
+      nir_tex_instr *query = nir_instr_as_tex(nir_def_instr(lod));
+      query->coord_components = comps;
+      nir_src_rewrite(
+         &query->src[nir_tex_instr_src_index(query, nir_tex_src_coord)].src, uv);
+      lod = nir_channel(b, lod, 1);
+   }
+
+   if (bias)
+      lod = nir_fadd(b, lod, nir_f2f32(b, bias));
+   if (min_lod)
+      lod = nir_fmax(b, lod, nir_f2f32(b, min_lod));
+
+   nir_def *w1 = nir_channel(b, samp_w12, 0);
+   nir_def *samp_min = nir_fmul_imm(
+      b, nir_u2f32(b, nir_ubitfield_extract_imm(b, w1, 0, 13)), 1.0 / 256);
+   nir_def *samp_max = nir_fmul_imm(
+      b, nir_u2f32(b, nir_ubitfield_extract_imm(b, w1, 16, 13)), 1.0 / 256);
+   lod = nir_fmin(b, nir_fmax(b, lod, samp_min), samp_max);
+
+   nir_def *level = nir_f2i32(
+      b, nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, lod, 0.5)), -1.0));
+   nir_def *levels = minmax_tex(b, tex, nir_texop_query_levels, NULL, NULL);
+   return nir_imax_imm(b, nir_imin(b, level, nir_iadd_imm(b, levels, -1)), 0);
+}
+
+static nir_def *
+emit_minmax_tg4(nir_builder *b, nir_tex_instr *tex, nir_def *coord,
+                nir_def *offset, nir_def *is_min)
+{
+   unsigned num_comps = tex->def.num_components - tex->is_sparse;
+   unsigned bit_size = tex->def.bit_size;
+   nir_component_mask_t read_mask = nir_def_components_read(&tex->def);
+
+   nir_def *chans[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < num_comps; c++) {
+      if (!(read_mask & BITFIELD_BIT(c))) {
+         chans[c] = nir_undef(b, 1, bit_size);
+         continue;
+      }
+
+      nir_def *texels = minmax_tex(b, tex, nir_texop_tg4, coord, NULL);
+      nir_tex_instr *tg4 = nir_instr_as_tex(nir_def_instr(texels));
+      tg4->component = c;
+      if (offset)
+         nir_tex_instr_add_src(tg4, nir_tex_src_offset, offset);
+
+      nir_def *r = minmax_reduce2(b, nir_channels(b, texels, 0x3),
+                                  nir_channels(b, texels, 0xc), is_min);
+      r = minmax_reduce2(b, nir_channel(b, r, 0), nir_channel(b, r, 1), is_min);
+      chans[c] = nir_f2fN(b, r, bit_size);
+   }
+
+   return nir_vec(b, chans, num_comps);
+}
+
+/* Sample every texel of the linear footprint at its centre, where the linear
+ * filter returns that texel. The sampler still does the wrapping.
+ * shortcut: a footprint across a cube edge takes the texels of the other face
+ * up to half a texel off centre, fetch by face when an application needs it.
+ */
+static nir_def *
+emit_minmax_taps(nir_builder *b, nir_tex_instr *tex, nir_def *coord,
+                 nir_def *offset, nir_def *level, nir_def *samp_bias,
+                 nir_def *is_min)
+{
+   const bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+   const unsigned comps = tex->coord_components - tex->is_array;
+   nir_def *size = minmax_tex(b, tex, nir_texop_txs, NULL, NULL);
+   nir_def *uv = nir_trim_vector(b, coord, comps);
+   nir_def *dir = NULL, *major = NULL;
+
+   if (cube) {
+      nir_def *abs = nir_fabs(b, uv);
+      nir_def *max = nir_fmax(b, nir_channel(b, abs, 0),
+                              nir_fmax(b, nir_channel(b, abs, 1),
+                                       nir_channel(b, abs, 2)));
+      major = nir_feq(b, abs, max);
+      dir = nir_fdiv(b, uv, max);
+      uv = nir_fadd_imm(b, nir_fmul_imm(b, dir, 0.5), 0.5);
+      size = nir_replicate(b, nir_channel(b, size, 0), 3);
+   } else {
+      size = nir_trim_vector(b, size, comps);
+   }
+   size = nir_i2f32(b, nir_imax_imm(b, nir_ushr(b, size, level), 1));
+
+   nir_def *first =
+      nir_ffloor(b, nir_fadd_imm(b, nir_fmul(b, uv, size), -0.5));
+   if (offset)
+      first = nir_fadd(b, first, nir_i2f32(b, offset));
+
+   /* The sampler adds its bias again. */
+   nir_def *lod = nir_fsub(b, nir_i2f32(b, level), samp_bias);
+   nir_def *acc = NULL;
+   for (unsigned tap = 0; tap < 1u << comps; tap++) {
+      nir_def *c[4];
+      for (unsigned i = 0; i < comps; i++) {
+         c[i] = nir_fdiv(b,
+                         nir_fadd_imm(b, nir_channel(b, first, i),
+                                      tap & BITFIELD_BIT(i) ? 1.5 : 0.5),
+                         nir_channel(b, size, i));
+         if (cube)
+            c[i] = nir_bcsel(b, nir_channel(b, major, i),
+                             nir_channel(b, dir, i),
+                             nir_fadd_imm(b, nir_fmul_imm(b, c[i], 2.0), -1.0));
+      }
+      if (tex->is_array)
+         c[comps] = nir_channel(b, coord, comps);
+
+      nir_def *texel = minmax_tex(b, tex, nir_texop_txl,
+                                  nir_vec(b, c, tex->coord_components), lod);
+      acc = acc ? minmax_reduce2(b, acc, texel, is_min) : texel;
+   }
+   return nir_f2fN(
+      b, nir_trim_vector(b, acc, tex->def.num_components - tex->is_sparse),
+      tex->def.bit_size);
+}
+
+static bool
+panvk_nir_lower_sampler_minmax(nir_shader *nir, const struct lower_desc_ctx *ctx)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      struct util_dynarray candidates;
+      util_dynarray_init(&candidates, NULL);
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
+                tex->op != nir_texop_txl && tex->op != nir_texop_txd)
+               continue;
+            if (tex->is_shadow)
+               continue;
+            if (nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
+               continue;
+            if (tex->sampler_dim != GLSL_SAMPLER_DIM_1D &&
+                tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
+                tex->sampler_dim != GLSL_SAMPLER_DIM_3D &&
+                tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE)
+               continue;
+            if (nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref) < 0 ||
+                nir_tex_instr_src_index(tex, nir_tex_src_texture_deref) < 0 ||
+                nir_tex_instr_src_index(tex, nir_tex_src_coord) < 0)
+               continue;
+
+            util_dynarray_append(&candidates, tex);
+         }
+      }
+
+      if (util_dynarray_num_elements(&candidates, nir_tex_instr *) == 0) {
+         util_dynarray_fini(&candidates);
+         continue;
+      }
+
+      nir_builder b = nir_builder_create(impl);
+      bool impl_progress = false;
+
+      util_dynarray_foreach(&candidates, nir_tex_instr *, texp) {
+         nir_tex_instr *tex = *texp;
+         int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+         nir_deref_instr *samp_deref =
+            nir_get_tex_deref(tex, nir_tex_src_sampler_deref);
+
+         /* Check immutable samplers for compile-time fast path. */
+         uint32_t set, binding, index_imm, max_idx;
+         nir_def *index_ssa;
+         get_resource_deref_binding(samp_deref, &set, &binding, &index_imm,
+                                    &index_ssa, &max_idx);
+         const struct panvk_descriptor_set_binding_layout *bind_layout =
+            get_binding_layout(set, binding, ctx);
+
+         int const_mode = -1; /* -1 = dynamic */
+         const struct mali_sampler_packed *const_desc = NULL;
+         if (bind_layout->immutable_samplers) {
+            if (index_ssa == NULL) {
+               const struct panvk_sampler *samp =
+                  bind_layout->immutable_samplers[index_imm];
+               if (samp) {
+                  const_mode = (int)samp->vk.reduction_mode;
+                  const_desc = &samp->descs[0];
+               }
+            } else {
+               bool any_minmax = false;
+               for (unsigned i = 0; i < bind_layout->desc_count; i++) {
+                  const struct panvk_sampler *samp =
+                     bind_layout->immutable_samplers[i];
+                  if (samp && samp->vk.reduction_mode !=
+                                 VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) {
+                     any_minmax = true;
+                     break;
+                  }
+               }
+               if (!any_minmax)
+                  const_mode = VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+            }
+         }
+
+         if (const_mode == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE)
+            continue;
+
+         b.cursor = nir_before_instr(&tex->instr);
+
+         nir_def *coord = tex->src[coord_idx].src.ssa;
+         int proj_idx = nir_tex_instr_src_index(tex, nir_tex_src_projector);
+         if (proj_idx >= 0) {
+            nir_def *inv_p = nir_frcp(&b, tex->src[proj_idx].src.ssa);
+            unsigned spatial = tex->coord_components - (tex->is_array ? 1 : 0);
+            nir_def *scaled = nir_fmul(&b, nir_trim_vector(&b, coord, spatial),
+                                       inv_p);
+            if (tex->is_array) {
+               nir_def *elems[4];
+               for (unsigned i = 0; i < spatial; i++)
+                  elems[i] = nir_channel(&b, scaled, i);
+               elems[spatial] = nir_channel(&b, coord, spatial);
+               coord = nir_vec(&b, elems, tex->coord_components);
+            } else {
+               coord = scaled;
+            }
+         }
+
+         /* Most devices never create a min/max sampler. Loading the sampler
+          * for every read just to find that out costs up to 85% on v9. */
+         nir_def *any_val = NULL;
+         if (!const_desc) {
+            nir_def *any =
+               nir_channel(&b, load_sysval(&b, common, 32, sampler_minmax), 0);
+            nir_push_if(&b, nir_ieq_imm(&b, any, 0));
+            nir_tex_instr *orig =
+               nir_instr_as_tex(nir_instr_clone(b.shader, &tex->instr));
+            nir_builder_instr_insert(&b, &orig->instr);
+            any_val = &orig->def;
+            nir_push_else(&b, NULL);
+         }
+
+         /* LOD clamp and reduction mode, LOD bias. */
+         nir_def *samp_w12 =
+            const_desc ? nir_imm_ivec2(&b, const_desc->opaque[1],
+                                       const_desc->opaque[2])
+                       : load_resource_deref_desc(&b, samp_deref,
+                                                  VK_DESCRIPTOR_TYPE_SAMPLER, 4,
+                                                  2, 32, ctx);
+         /* The compare function field holds the reduction mode, see
+          * panvk_sampler_fill_desc().
+          */
+         nir_def *mode = nir_ubitfield_extract_imm(
+            &b, nir_channel(&b, samp_w12, 0), 13, 3);
+         nir_def *is_min =
+            nir_ieq_imm(&b, mode, VK_SAMPLER_REDUCTION_MODE_MIN);
+         nir_def *is_max =
+            nir_ieq_imm(&b, mode, VK_SAMPLER_REDUCTION_MODE_MAX);
+
+         nir_def *mm_val = NULL;
+         nir_def *orig_val = NULL;
+         nir_push_if(&b, nir_ior(&b, is_min, is_max));
+         {
+            nir_def *offset = nir_get_tex_src(tex, nir_tex_src_offset);
+            nir_def *lod = nir_get_tex_src(tex, nir_tex_src_lod);
+            const bool lod_is_zero =
+               lod && nir_scalar_is_const(nir_get_scalar(lod, 0)) &&
+               nir_scalar_as_float(nir_get_scalar(lod, 0)) == 0.0;
+            nir_def *bias = nir_fmul_imm(
+               &b,
+               nir_i2f32(&b, nir_ibitfield_extract_imm(
+                                &b, nir_channel(&b, samp_w12, 1), 0, 16)),
+               1.0 / 256);
+
+            if (lod_is_zero && (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+                                tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)) {
+               /* A gather reads level 0 only (v9 has no LOD for it). */
+               mm_val = emit_minmax_tg4(&b, tex, coord, offset, is_min);
+            } else {
+               nir_def *level = minmax_level(&b, tex, coord, samp_w12, bias);
+               mm_val = emit_minmax_taps(&b, tex, coord, offset, level, bias,
+                                         is_min);
+            }
+
+            if (tex->is_sparse) {
+               /* The residency code of the plain access: same texels. */
+               nir_tex_instr *plain =
+                  nir_instr_as_tex(nir_instr_clone(b.shader, &tex->instr));
+               nir_builder_instr_insert(&b, &plain->instr);
+
+               nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+               const unsigned n = tex->def.num_components;
+               for (unsigned i = 0; i < n; i++)
+                  comps[i] = nir_channel(&b, i < n - 1 ? mm_val : &plain->def, i);
+               mm_val = nir_vec(&b, comps, n);
+            }
+         }
+         nir_push_else(&b, NULL);
+         {
+            nir_tex_instr *orig =
+               nir_instr_as_tex(nir_instr_clone(b.shader, &tex->instr));
+            nir_builder_instr_insert(&b, &orig->instr);
+            orig_val = &orig->def;
+         }
+         nir_pop_if(&b, NULL);
+         nir_def *result = nir_if_phi(&b, mm_val, orig_val);
+         if (!const_desc) {
+            nir_pop_if(&b, NULL);
+            result = nir_if_phi(&b, any_val, result);
+         }
+
+         nir_def_replace(&tex->def, result);
+         impl_progress = true;
+         progress = true;
+      }
+
+      util_dynarray_fini(&candidates);
+      if (impl_progress)
+         nir_progress(true, impl, nir_metadata_none);
+   }
+
+   return progress;
+}
+#endif
+
 void
 panvk_per_arch(nir_lower_descriptors)(
    nir_shader *nir, struct panvk_device *dev,
@@ -1584,6 +2694,18 @@ panvk_per_arch(nir_lower_descriptors)(
 
    for (uint32_t i = 0; i < set_layout_count; i++)
       ctx.set_layouts[i] = to_panvk_descriptor_set_layout(set_layouts[i]);
+
+#if PAN_ARCH < 10
+   if (dev->vk.enabled_features.samplerFilterMinmax) {
+      NIR_PASS(_, nir, panvk_nir_lower_sampler_minmax, &ctx);
+   }
+#endif
+
+#if PAN_ARCH < 9
+   nir_shader_instructions_pass(nir, scan_direct_tex_access, nir_metadata_all,
+                                &ctx);
+   desc_info->direct_mask = ctx.direct_mask;
+#endif
 
    NIR_PASS(progress, nir, nir_shader_instructions_pass,
             collect_instr_desc_access, nir_metadata_all, &ctx);

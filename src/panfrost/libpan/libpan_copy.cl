@@ -72,7 +72,8 @@ panlib_copy_mem(global uchar *dst, global const uchar *src, uint64_t size)
  * and may be capped, so each thread loops until the whole size is covered.
  */
 KERNEL(PANLIB_COPY_MEM_WG_SIZE)
-panlib_copy_mem_indirect(global const uint32_t *cmd)
+panlib_copy_mem_indirect(global const uint32_t *cmd, uint32_t arena_hi,
+                         uint32_t slice_hi)
 {
    /* VkCopyMemoryIndirectCommandKHR is only guaranteed to be 4-byte
     * aligned, read it as 32-bit words.
@@ -80,6 +81,10 @@ panlib_copy_mem_indirect(global const uint32_t *cmd)
    uintptr_t src = upsample(cmd[1], cmd[0]);
    uintptr_t dst = upsample(cmd[3], cmd[2]);
    uint64_t size = upsample(cmd[5], cmd[4]);
+
+   /* kbase_sparse_store_va() */
+   if (cmd[3] - arena_hi < slice_hi)
+      dst += (uint64_t)slice_hi << 32;
 
    panlib_copy_mem_body(dst, src, size);
 }

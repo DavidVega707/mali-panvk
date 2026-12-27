@@ -84,6 +84,9 @@ struct panvk_dispatch_info {
 
 #if PAN_ARCH >= 10
    enum panvk_csf_barrier barrier;
+
+   /* The shader has graphics sysvals: compute ones have other data there. */
+   bool gfx_sysvals;
 #endif
 };
 

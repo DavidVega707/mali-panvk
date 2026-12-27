@@ -37,6 +37,7 @@ struct panvk_image {
 
    struct {
       VkDeviceAddress device_address;
+      struct panvk_sparse_range *range; /* kbase only */
    } sparse;
 
    uint8_t plane_count;
@@ -51,10 +52,104 @@ struct panvk_image {
 
    /* Whether this image is part of a WSI swapchain. */
    bool wsi_swapchain_image;
+
+   /* BCn on HW without BC texturing: planes[0] keeps the raw blocks (linear),
+    * bc_decoded holds GPU-decoded texels used by sampled views, placed
+    * bc_decoded_offset bytes after the image base.
+    *
+    * bc_gfx: bc_decoded mirrors planes[0] of the internal colour image
+    * bc_shadow (same memory), written by a fragment decode pass, so it gets
+    * the regular modifier choice (AFBC, U-interleaved) and compact storage
+    * formats. Otherwise bc_decoded is LINEAR and written by compute. */
+   bool bc_emul;
+   bool bc_gfx;
+   /* bc_gfx image with sparse binding: bc_shadow is a sparse image with its own
+    * address range, bound by panvk_sparse_bind_bc(), and planes[0] is tiled. */
+   bool bc_sparse;
+   VkFormat bc_format;
+   struct panvk_image_plane bc_decoded;
+   uint64_t bc_decoded_offset;
+   /* BC4/BC5 image that may get views of both signs: bc_decoded has a second
+    * set of array layers with the blocks decoded by the other sign, from layer
+    * bc_sign_layer on. 0: no such layers. */
+   uint32_t bc_sign_layer;
+   VkImage bc_shadow;
+
+   /* BC lowmem (csf-v11/197), on bc_gfx images only:
+    * 1: BC1-BC5, bc_shadow is an ETC2/EAC image (U-interleaved) written by
+    *    the panvk_bc_etc2 transcoder;
+    * 2: BC6H/BC7, the exact bc_shadow, only set together with bc_no_raw
+    *    or bc_raw_store (csf-v11/201);
+    * 3: BC6H UF16, bc_shadow is an ASTC 4x4 HDR image (U-interleaved)
+    *    written by the panvk_bc_astc transcoder (csf-v11/202). BC7 on GPUs
+    *    without AFRC: ASTC 4x4 LDR, panvk_bc_bc7.comp -DPANVK_BC_ASTC;
+    * 4: BC6H, the exact B10G11R11 / RGBA16F bc_shadow, U-interleaved and
+    *    written by the BC6H block decoder (panvk_bc_bc6.comp
+    *    -DPANVK_BC_BLOCK, csf-v11/210), raw blocks as for 1.
+    * bc_no_raw: the image can never be read back (no TRANSFER_SRC or
+    * HOST_TRANSFER usage), so planes[0] (the raw blocks) gets no memory and
+    * is never written: uploads and copies go straight to the shadow. */
+   uint8_t bc_lowmem;
+   bool bc_no_raw;
+
+   /* BC raw store (csf-v11/201): a lowmem image that can be read back
+    * (TRANSFER_SRC) keeps its raw blocks outside the image memory, in a
+    * driver BO that only exists while command buffers use it and is
+    * written to a spill file otherwise. planes[0].plane.base points at
+    * the BO while it exists (0 otherwise): every raw access must go
+    * through panvk_bc_raw_acquire() first. NULL for other images. */
+   struct panvk_bc_raw *bc_raw;
+   /* Set by panvk_image_init() when the image gets a raw store (bc_raw is
+    * created by vkCreateImage). The raw blocks take no image memory. */
+   bool bc_raw_store;
+   /* csf-v11/207, PANVK_BC_RAW=lazy (default on v10+ and for ASTC BC7): a readable
+    * (TRANSFER_SRC) 2D BC1-BC5 or ASTC BC7 lowmem image keeps no raw blocks either
+    * (bc_no_raw is set too). A BC -> BC copy from it copies the shadow
+    * blocks; a read of its raw blocks (copy to memory, to a non-BC or
+    * differently shadowed image) gets blocks fitted to the shadow. */
+   bool bc_raw_lazy;
+   /* Bytes counted by panvk_mem_bc_bind(), 0 while unbound. */
+   uint64_t bc_bound_B;
+   /* enum panvk_bc_refusal bits, 0 on the lowmem path (PANVK_BC_REFUSED_VKD3D:
+    * on it, but with raw blocks). Only for the log. */
+   uint16_t bc_refused;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_image, vk.base, VkImage,
                                VK_OBJECT_TYPE_IMAGE)
+
+/* The shadow is written by a compute transcoder (ETC2/EAC or ASTC) or the
+ * BC6H block decoder. */
+static inline bool
+panvk_bc_xcoded(const struct panvk_image *image)
+{
+   return image->bc_lowmem == 1 || image->bc_lowmem == 3 ||
+          image->bc_lowmem == 4;
+}
+
+struct util_dynarray;
+
+/* Make the raw blocks of a bc_raw image resident for a command buffer that
+ * is being recorded: (re)creates the BO if needed (zeroed, or read back from
+ * the spill file), sets planes[0].plane.base and adds the store to 'refs'
+ * (an array of struct panvk_bc_raw *, released when the command buffer can
+ * no longer be pending). 'write': the command buffer writes raw blocks;
+ * 'full': it overwrites all of them (nothing to read back). */
+VkResult panvk_bc_raw_acquire(struct panvk_image *image,
+                              struct util_dynarray *refs, bool write,
+                              bool full);
+
+/* Drop the references of a command buffer that is reset or freed. Stores
+ * no command buffer uses any more are spilled by a worker thread. */
+void panvk_bc_raw_release(struct util_dynarray *refs);
+
+/* Device teardown: wait for pending spills, close the spill file. */
+struct panvk_device;
+void panvk_bc_raw_device_finish(struct panvk_device *dev);
+
+/* csf-v11/206: expand the EAC endpoint pair table of kind (0 alpha, 1 R11,
+ * 2 signed R11) into out[2 * 65536] (bc/panvk_bc_eac_lut.h). */
+void panvk_bc_eac_expand_table(int kind, uint32_t *out);
 
 
 static inline void
@@ -69,6 +164,182 @@ panvk_image_set_compression_props(VkImageCompressionPropertiesEXT *props,
                                      : VK_IMAGE_COMPRESSION_DISABLED_EXT;
    props->imageCompressionFixedRateFlags =
       VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT;
+}
+
+static inline bool
+panvk_format_is_bc(VkFormat format)
+{
+   return format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK &&
+          format <= VK_FORMAT_BC7_SRGB_BLOCK;
+}
+
+/* Storage format of the decoded plane. BC4/BC5 use 16-bit RG to keep the
+ * interpolation precision; BC1-3/7 decode to RGBA8, BC6H to RGBA16F. */
+static inline VkFormat
+panvk_bc_decoded_format(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
+   case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+   case VK_FORMAT_BC2_UNORM_BLOCK:
+   case VK_FORMAT_BC3_UNORM_BLOCK:
+   case VK_FORMAT_BC7_UNORM_BLOCK:
+      return VK_FORMAT_R8G8B8A8_UNORM;
+   case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+   case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+   case VK_FORMAT_BC2_SRGB_BLOCK:
+   case VK_FORMAT_BC3_SRGB_BLOCK:
+   case VK_FORMAT_BC7_SRGB_BLOCK:
+      return VK_FORMAT_R8G8B8A8_SRGB;
+   case VK_FORMAT_BC4_UNORM_BLOCK:
+   case VK_FORMAT_BC5_UNORM_BLOCK:
+      return VK_FORMAT_R16G16_UNORM;
+   case VK_FORMAT_BC4_SNORM_BLOCK:
+   case VK_FORMAT_BC5_SNORM_BLOCK:
+      return VK_FORMAT_R16G16_SNORM;
+   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
+   case VK_FORMAT_BC6H_SFLOAT_BLOCK:
+      return VK_FORMAT_R16G16B16A16_SFLOAT;
+   default:
+      return VK_FORMAT_UNDEFINED;
+   }
+}
+
+/* Storage format of the decoded plane on the fragment decode path: the
+ * narrowest renderable format that holds the decoder output. BC4/BC5 decode
+ * 8-bit endpoints to R8/RG8 (max error 0.5 LSB), BC6H UF16 to B10G11R11
+ * (6/5-bit mantissa). sRGB-ness comes from the view, not the storage. */
+static inline VkFormat
+panvk_bc_compact_format(VkFormat format, bool wide)
+{
+   switch (format) {
+   case VK_FORMAT_BC4_UNORM_BLOCK:
+      return wide ? VK_FORMAT_R16G16_UNORM : VK_FORMAT_R8_UNORM;
+   case VK_FORMAT_BC4_SNORM_BLOCK:
+      return wide ? VK_FORMAT_R16G16_SNORM : VK_FORMAT_R8_SNORM;
+   case VK_FORMAT_BC5_UNORM_BLOCK:
+      return wide ? VK_FORMAT_R16G16_UNORM : VK_FORMAT_R8G8_UNORM;
+   case VK_FORMAT_BC5_SNORM_BLOCK:
+      return wide ? VK_FORMAT_R16G16_SNORM : VK_FORMAT_R8G8_SNORM;
+   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
+      return wide ? VK_FORMAT_R16G16B16A16_SFLOAT
+                  : VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+   case VK_FORMAT_BC6H_SFLOAT_BLOCK:
+      return VK_FORMAT_R16G16B16A16_SFLOAT;
+   default:
+      return VK_FORMAT_R8G8B8A8_UNORM;
+   }
+}
+
+/* Storage format of the texels of a bc_sparse image: what the accuracy rules of
+ * D3D take (D3D11.3 functional spec, 19.5). BC4/BC5 may be off by 1/65535 plus
+ * 3% of the endpoint distance, BC6H not at all. */
+static inline VkFormat
+panvk_bc_sparse_format(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_BC4_UNORM_BLOCK:
+      return VK_FORMAT_R16_UNORM;
+   case VK_FORMAT_BC4_SNORM_BLOCK:
+      return VK_FORMAT_R16_SNORM;
+   default:
+      return panvk_bc_compact_format(format, true);
+   }
+}
+
+/* ETC2/EAC storage format of a lowmem shadow (UNORM for the sRGB pairs; the
+ * view picks sRGB), or VK_FORMAT_UNDEFINED for BC6H/BC7. */
+static inline VkFormat
+panvk_bc_lowmem_format(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
+   case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+      return VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
+   case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+   case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+      return VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK;
+   case VK_FORMAT_BC2_UNORM_BLOCK:
+   case VK_FORMAT_BC2_SRGB_BLOCK:
+   case VK_FORMAT_BC3_UNORM_BLOCK:
+   case VK_FORMAT_BC3_SRGB_BLOCK:
+      return VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK;
+   case VK_FORMAT_BC4_UNORM_BLOCK:
+      return VK_FORMAT_EAC_R11_UNORM_BLOCK;
+   case VK_FORMAT_BC4_SNORM_BLOCK:
+      return VK_FORMAT_EAC_R11_SNORM_BLOCK;
+   case VK_FORMAT_BC5_UNORM_BLOCK:
+      return VK_FORMAT_EAC_R11G11_UNORM_BLOCK;
+   case VK_FORMAT_BC5_SNORM_BLOCK:
+      return VK_FORMAT_EAC_R11G11_SNORM_BLOCK;
+   default:
+      return VK_FORMAT_UNDEFINED;
+   }
+}
+
+/* PANVK_BC_SIGN_VIEWS=1: images get panvk_image::bc_sign_layer. Off by default:
+ * vkd3d-proton creates every BC texture as if it could get both signs. */
+bool panvk_bc_sign_views(void);
+
+/* The same BC4/BC5 format, or decoded format of one, with the other sign. */
+static inline VkFormat
+panvk_bc_other_sign(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_BC4_UNORM_BLOCK:
+      return VK_FORMAT_BC4_SNORM_BLOCK;
+   case VK_FORMAT_BC4_SNORM_BLOCK:
+      return VK_FORMAT_BC4_UNORM_BLOCK;
+   case VK_FORMAT_BC5_UNORM_BLOCK:
+      return VK_FORMAT_BC5_SNORM_BLOCK;
+   case VK_FORMAT_BC5_SNORM_BLOCK:
+      return VK_FORMAT_BC5_UNORM_BLOCK;
+   case VK_FORMAT_R8_UNORM:
+      return VK_FORMAT_R8_SNORM;
+   case VK_FORMAT_R8_SNORM:
+      return VK_FORMAT_R8_UNORM;
+   case VK_FORMAT_R8G8_UNORM:
+      return VK_FORMAT_R8G8_SNORM;
+   case VK_FORMAT_R8G8_SNORM:
+      return VK_FORMAT_R8G8_UNORM;
+   case VK_FORMAT_R16G16_UNORM:
+      return VK_FORMAT_R16G16_SNORM;
+   case VK_FORMAT_R16G16_SNORM:
+      return VK_FORMAT_R16G16_UNORM;
+   default:
+      UNREACHABLE("not a BC4/BC5 format");
+   }
+}
+
+/* Texture format for a BC view of an emulated image: the image's storage
+ * format, with the view picking sRGB or UNORM for RGBA8 and ETC2 storage. */
+static inline enum pipe_format
+panvk_bc_view_pfmt(const struct panvk_image *image, VkFormat view_format)
+{
+   VkFormat f = image->bc_format;
+   const bool srgb = vk_format_is_srgb(view_format);
+
+   switch (f) {
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+      f = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+      break;
+   case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK:
+      f = srgb ? VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK : f;
+      break;
+   case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK:
+      f = srgb ? VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK : f;
+      break;
+   case VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK:
+      f = srgb ? VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK : f;
+      break;
+   case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
+      f = srgb ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : f;
+      break;
+   default:
+      break;
+   }
+   return vk_format_to_pipe_format(f);
 }
 
 static inline unsigned
@@ -168,6 +439,11 @@ struct panvk_sparse_block_desc {
     * the given arguments */
    bool standard;
 };
+
+/* Contiguous pieces of equal size that make up a sparse block of an image with
+ * residency: one with the 64K interleaved layout, a row of U-tiles each with
+ * the U-interleaved one. They are row_stride_B apart. */
+uint32_t panvk_image_sparse_rows(const struct panvk_image *image);
 
 struct panvk_sparse_block_desc panvk_get_sparse_block_desc(VkImageType type, VkFormat format);
 

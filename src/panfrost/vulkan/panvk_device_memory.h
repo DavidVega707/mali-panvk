@@ -20,6 +20,10 @@ struct panvk_device_memory {
       void *host;
    } addr;
 
+   /* Decoded texels of the BC tiles in this memory that sparse images use, see
+    * panvk_sparse_bind_bc(). */
+   struct hash_table_u64 *bc_texels;
+
    struct {
       /* Don't use this pointer, it's only to have user memory dumped when
        * PANVK_DEBUG=dump. */

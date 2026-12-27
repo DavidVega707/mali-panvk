@@ -432,9 +432,10 @@ va_insert_flow_control_nops(bi_context *ctx)
             if (ctx->inputs->is_blend)
                break;
 
-            assert(!I->wait_resource || ctx->arch >= 10);
+            /* v9 has no wait for resource reads, use the full wait there. */
+            bool wait_resource = I->wait_resource && ctx->arch >= 10;
             bi_flow(ctx, bi_before_instr(I),
-                    I->wait_resource ? VA_FLOW_WAIT_RESOURCE : VA_FLOW_WAIT);
+                    wait_resource ? VA_FLOW_WAIT_RESOURCE : VA_FLOW_WAIT);
             break;
          }
 

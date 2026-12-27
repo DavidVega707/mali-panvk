@@ -175,6 +175,19 @@ panvk_sampler_fill_desc(const struct VkSamplerCreateInfo *info,
 
 #if PAN_ARCH >= 10
       cfg.reduction_mode = panvk_translate_reduction_mode(reduction_mode);
+#else
+      /* The shader emulates samplerFilterMinmax and reads the mode from the
+       * compare function (1 = MIN, 2 = MAX), see
+       * panvk_nir_lower_sampler_minmax(). A sampler has either a comparison
+       * or a reduction (VUID-VkSamplerCreateInfo-compareEnable-01423), and
+       * only depth comparison instructions use the field. Not in word 3:
+       * it is reserved, and v7 jobs that used it hit DATA_INVALID_FAULT.
+       * With NEAREST filters the footprint is one texel, no reduction needed.
+       */
+      if (!info->compareEnable &&
+          (min_filter != VK_FILTER_NEAREST || mag_filter != VK_FILTER_NEAREST ||
+           info->mipmapMode != VK_SAMPLER_MIPMAP_MODE_NEAREST))
+         cfg.compare_function = (enum mali_func)reduction_mode;
 #endif
    }
 }
@@ -202,7 +215,16 @@ panvk_per_arch(CreateSampler)(VkDevice _device,
       vk_sampler_border_color_value(pCreateInfo, &fmt);
 
 #if PAN_ARCH == 7
-   panvk_afbc_reswizzle_border_color(&border_color, fmt);
+   /* With customBorderColorWithoutFormat enabled, no image of the device
+    * has AFBC with an R/B-swapped order and views keep the native order
+    * (jm-v7 044), so the border color is used as is. */
+   if (!device->vk.enabled_features.customBorderColorWithoutFormat)
+      panvk_afbc_reswizzle_border_color(&border_color, fmt);
+#endif
+
+#if PAN_ARCH < 10
+   if (sampler->vk.reduction_mode != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE)
+      p_atomic_set(&device->sampler_minmax, 1);
 #endif
 
    sampler->desc_count = 1;
@@ -224,6 +246,14 @@ panvk_per_arch(CreateSampler)(VkDevice _device,
                                  border_color, chroma_filter, chroma_filter,
                                  sampler->vk.reduction_mode,
                                  pCreateInfo->flags);
+      }
+   }
+
+   /* See check_tex_desc() in panvk_vX_image_view.c. */
+   if (PANVK_DEBUG(KBASE_DIAG)) {
+      for (uint32_t i = 0; i < sampler->desc_count; i++) {
+         pan_unpack(&sampler->descs[i], SAMPLER, unused);
+         (void)unused;
       }
    }
 

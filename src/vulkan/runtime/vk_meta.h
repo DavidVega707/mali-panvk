@@ -91,6 +91,14 @@ struct vk_meta_copy_image_properties {
 
    /* Size of the image tile. Used to select the optimal workgroup size. */
    VkExtent3D tile_size;
+
+   /* The image has a block-compressed format and Arm's U-interleaved layout.
+    * That has tiles of 4x4 blocks, while an uncompressed view of the same memory
+    * has tiles of 16x16 texels: 16 tiles of a row of blocks in U order. The
+    * copy shaders translate the coordinates. The driver must give such a view
+    * the extent in blocks divided by 4, aligned to 16 in width, and with the
+    * height multiplied by 16. */
+   bool block_u_interleaved;
 };
 
 enum vk_meta_buffer_chunk_size_id {

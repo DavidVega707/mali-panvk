@@ -37,6 +37,10 @@ struct pan_compile_inputs {
    const struct pan_model *model;
    bool is_blend, is_blit;
    bool no_idvs;
+   /* Passthrough already wrote screen-space position for the selected
+    * viewport. Skip nir_lower_viewport_transform so it is not applied twice.
+    */
+   bool skip_viewport_transform;
    uint32_t view_mask;
 
    /* Number of colour buffers gl_FragColor broadcasts to.  Only useful for
@@ -51,6 +55,11 @@ struct pan_compile_inputs {
 
    /* Varying layout in memory, if known */
    const struct pan_varying_layout *varying_layout;
+
+   /* Optional: runs when every store and atomic of the application, however it
+    * computed the address (descriptor, image or raw pointer), is a global one.
+    */
+   bool (*lower_global_stores)(nir_shader *nir);
 
    /* Settings to move constants into the FAU. */
    struct {
@@ -447,6 +456,7 @@ struct pan_shader_info {
          bool writes_coverage;
          bool sidefx;
          bool sample_shading;
+         bool pixel_interlock;
          bool early_fragment_tests;
          bool can_early_z, can_fpk;
          bool untyped_color_outputs;
@@ -638,6 +648,14 @@ pan_res_handle(unsigned table, unsigned index)
 
    return (table << 24) | index;
 }
+
+/*
+ * Software flag in dword 7 of a v9/v10 texel buffer descriptor, next to the
+ * conversion. Set when the format has no alpha channel, so that robust
+ * out-of-bounds loads can return (0, 0, 0, 1). It is not part of the
+ * conversion and is masked off before the conversion is used.
+ */
+#define PAN_VA_BUF_CVT_NO_ALPHA BITFIELD_BIT(31)
 
 void pan_disassemble(FILE *fp, const void *code, size_t size, uint64_t gpu_id,
                      bool verbose);

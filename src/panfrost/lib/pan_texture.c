@@ -1256,6 +1256,13 @@ pan_texture_get_extent(const struct pan_image_view *iview,
       assert(util_format_get_blockheight(iview->format) == 1);
       assert(util_format_get_blockheight(iview->format) == 1);
       assert(iview->last_level == iview->first_level);
+
+      /* Tiles of 4x4 blocks seen as tiles of 16x16 texels: 16 of them in a row
+       * are one. The user of the view translates the coordinates. */
+      if (iprops->modifier == DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED) {
+         extent_px.width = ALIGN_POT(DIV_ROUND_UP(extent_px.width, 4), 16);
+         extent_px.height = DIV_ROUND_UP(extent_px.height, 4) * 16;
+      }
    }
 
    return extent_px;

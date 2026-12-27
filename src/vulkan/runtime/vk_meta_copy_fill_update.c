@@ -64,6 +64,9 @@ struct vk_meta_copy_image_view {
          } depth, stencil;
       };
    };
+
+   /* See vk_meta_copy_image_properties. Not a bool: keys have no padding. */
+   uint32_t block_u_interleaved;
 };
 
 struct vk_meta_copy_buffer_image_key {
@@ -598,10 +601,40 @@ copy_create_dst_image_view(struct vk_command_buffer *cmd,
    return vk_meta_create_image_view(cmd, meta, &info, view_out);
 }
 
+/* Coordinates of a block in an uncompressed view of an image with
+ * block_u_interleaved. */
 static nir_def *
-trim_img_coords(nir_builder *b, VkImageViewType view_type, nir_def *coords)
+block_u_interleaved_coords(nir_builder *b, nir_def *coords)
 {
-   switch (view_type) {
+   nir_def *x = nir_channel(b, coords, 0);
+   nir_def *y = nir_channel(b, coords, 1);
+   nir_def *tile_x = nir_ushr_imm(b, x, 2);
+   nir_def *tile_y = nir_ushr_imm(b, y, 2);
+
+   /* Bits 0 and 2 of the position in U order are x ^ y, bits 1 and 3 are y. */
+   nir_def *sub_y =
+      nir_ior(b, nir_ubitfield_extract_imm(b, tile_x, 1, 1),
+              nir_iand_imm(b, nir_ushr_imm(b, tile_x, 2), 2));
+   nir_def *sub_x =
+      nir_ixor(b, sub_y,
+               nir_ior(b, nir_iand_imm(b, tile_x, 1),
+                       nir_iand_imm(b, nir_ushr_imm(b, tile_x, 1), 2)));
+
+   x = nir_iadd(b, nir_iand_imm(b, tile_x, ~15u),
+                nir_iadd(b, nir_ishl_imm(b, sub_x, 2), nir_iand_imm(b, x, 3)));
+   y = nir_iadd(b, nir_ishl_imm(b, tile_y, 4),
+                nir_iadd(b, nir_ishl_imm(b, sub_y, 2), nir_iand_imm(b, y, 3)));
+   return nir_vec3(b, x, y, nir_channel(b, coords, 2));
+}
+
+static nir_def *
+trim_img_coords(nir_builder *b, const struct vk_meta_copy_image_view *view,
+                nir_def *coords)
+{
+   if (view->block_u_interleaved)
+      coords = block_u_interleaved_coords(b, coords);
+
+   switch (view->type) {
    case VK_IMAGE_VIEW_TYPE_1D:
       return nir_channel(b, coords, 0);
 
@@ -1046,7 +1079,7 @@ build_image_to_buffer_shader(const struct vk_meta_device *meta,
       load_info(b, struct vk_meta_copy_buffer_image_info, img.offset.z));
 
    nir_def *img_coords =
-      trim_img_coords(b, key->img.view.type, nir_iadd(b, copy_id, img_offs));
+      trim_img_coords(b, &key->img.view, nir_iadd(b, copy_id, img_offs));
 
    VkFormat iview_fmt =
       copy_img_view_format_for_aspect(&key->img.view, key->img.aspect);
@@ -1235,7 +1268,7 @@ build_buffer_to_image_cs(const struct vk_meta_device *meta,
       load_info(b, struct vk_meta_copy_buffer_image_info, img.offset.z));
 
    nir_def *img_coords =
-      trim_img_coords(b, key->img.view.type, nir_iadd(b, copy_id, img_offs));
+      trim_img_coords(b, &key->img.view, nir_iadd(b, copy_id, img_offs));
 
    img_coords = nir_pad_vector_imm_int(b, img_coords, 0, 4);
 
@@ -1392,6 +1425,7 @@ img_copy_view_info(VkImageViewType view_type, VkImageAspectFlags aspects,
 {
    struct vk_meta_copy_image_view view = {
       .type = view_type,
+      .block_u_interleaved = img_props->block_u_interleaved,
    };
 
    assert(aspects &
@@ -1833,7 +1867,7 @@ build_copy_image_fs(const struct vk_meta_device *meta, const void *key_data)
          : nir_vec3(b, nir_channel(b, out_coord_xy, 0),
                     nir_channel(b, out_coord_xy, 1), out_layer);
 
-   src_coords = trim_img_coords(b, key->src.view.type,
+   src_coords = trim_img_coords(b, &key->src.view,
                                 nir_iadd(b, src_coords, src_offset));
 
    nir_def *sample_id =
@@ -1928,9 +1962,9 @@ build_copy_image_cs(const struct vk_meta_device *meta, const void *key_data)
       load_info(b, struct vk_meta_copy_image_cs_info, dst_img.offset.y),
       load_info(b, struct vk_meta_copy_image_cs_info, dst_img.offset.z));
 
-   nir_def *src_coords = trim_img_coords(b, key->src.view.type,
+   nir_def *src_coords = trim_img_coords(b, &key->src.view,
                                          nir_iadd(b, copy_id, src_offset));
-   nir_def *dst_coords = trim_img_coords(b, key->dst.view.type,
+   nir_def *dst_coords = trim_img_coords(b, &key->dst.view,
                                          nir_iadd(b, copy_id, dst_offset));
 
    dst_coords = nir_pad_vector_imm_int(b, dst_coords, 0, 4);

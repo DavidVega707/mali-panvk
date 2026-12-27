@@ -365,6 +365,17 @@ vk_common_ImportFenceFdKHR(VkDevice _device,
       const struct vk_sync_type *sync_type =
          get_fence_sync_type(device->physical, handle_type);
 
+      /* A sync type that can import but not export a sync_file (panvk on
+       * kbase JM) is not found above: import into the permanent type.
+       */
+      if (sync_type == NULL &&
+          handle_type == VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT &&
+          fence->permanent.type->import_sync_file)
+         sync_type = fence->permanent.type;
+
+      if (sync_type == NULL)
+         return vk_error(fence, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
       VkResult result = vk_sync_create(device, sync_type, 0 /* flags */,
                                        0 /* initial_value */, &temporary);
       if (result != VK_SUCCESS)
@@ -374,7 +385,9 @@ vk_common_ImportFenceFdKHR(VkDevice _device,
    } else {
       sync = &fence->permanent;
    }
-   assert(handle_type & vk_sync_fence_handle_types(sync->type));
+   assert((handle_type & vk_sync_fence_handle_types(sync->type)) ||
+          (handle_type == VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT &&
+           sync->type->import_sync_file));
 
    VkResult result;
    switch (pImportFenceFdInfo->handleType) {

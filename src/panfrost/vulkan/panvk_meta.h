@@ -22,6 +22,16 @@ enum panvk_meta_object_key_type {
    PANVK_META_OBJECT_KEY_FB_ZS_PRELOAD_SHADER,
    PANVK_META_OBJECT_KEY_FB_COLOR_PRELOAD_SHADER,
    PANVK_META_OBJECT_KEY_FB_RESOLVE_SHADER,
+   PANVK_META_OBJECT_KEY_BC_DECODE_LAYOUT,
+   PANVK_META_OBJECT_KEY_BC_DECODE_SHADER,
+   PANVK_META_OBJECT_KEY_BC_DECODE_GFX_LAYOUT,
+   PANVK_META_OBJECT_KEY_BC_DECODE_GFX_SHADER,
+   PANVK_META_OBJECT_KEY_BC_XCODE_LAYOUT,
+   PANVK_META_OBJECT_KEY_BC_XCODE_SHADER,
+   PANVK_META_OBJECT_KEY_BC_SCOPY_LAYOUT,
+   PANVK_META_OBJECT_KEY_BC_SCOPY_SHADER,
+   PANVK_META_OBJECT_KEY_BC_REENC_LAYOUT,
+   PANVK_META_OBJECT_KEY_BC_REENC_SHADER,
 };
 
 static inline VkFormat
@@ -172,6 +182,9 @@ panvk_meta_copy_get_image_properties(struct panvk_image *img,
       props.tile_size.depth = 1;
    }
 
+   props.block_u_interleaved =
+      mod == DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED &&
+      util_format_is_compressed(pfmt);
    return props;
 }
 
@@ -189,4 +202,13 @@ VkResult panvk_per_arch(meta_get_copy_desc_job)(
    const struct panvk_shader_desc_state *shader_desc_state,
    uint32_t attrib_buf_idx_offset, struct pan_ptr *job_desc);
 #endif
+
+struct panvk_cmd_buffer;
+
+void panvk_per_arch(cmd_bc_decode_zero_initialized)(
+   struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *dep_info);
+
+/* The command buffer is no longer pending (reset or freed): log its
+ * PANVK_DEBUG=bc_timing records (csf-v11/200), drop its BC raw stores. */
+void panvk_per_arch(cmd_bc_release)(struct panvk_cmd_buffer *cmdbuf);
 #endif

@@ -15,6 +15,7 @@
 #include "vk_log.h"
 #include "vk_ycbcr_conversion.h"
 
+#include "panvk_descriptor_set_layout.h"
 #include "panvk_device.h"
 #include "panvk_entrypoints.h"
 #include "panvk_image.h"
@@ -52,6 +53,9 @@ panvk_storage_pview(const struct panvk_image_view *view,
 {
    struct pan_image_view spview = *pview;
 
+   if (spview.dim == MALI_TEXTURE_DIMENSION_CUBE)
+      spview.dim = MALI_TEXTURE_DIMENSION_2D;
+
    /* A storage view only sees its Z-slice range. The range defaults to the
     * full view depth, so non-sliced views are left unchanged
     * (VK_EXT_image_sliced_view_of_3d).
@@ -63,6 +67,75 @@ panvk_storage_pview(const struct panvk_image_view *view,
    }
 
    return spview;
+}
+
+/* A format with the texel or block size of the image, in which the constant of
+ * unbound tiles (see panvk_sparse.c) has a red channel other than zero. */
+static enum pipe_format
+get_sparse_probe_format(enum pipe_format format)
+{
+   const bool compressed = util_format_is_compressed(format);
+
+   switch (util_format_get_blocksize(format)) {
+   case 1:
+      return PIPE_FORMAT_R8_UNORM;
+   case 2:
+      return PIPE_FORMAT_R8G8_UNORM;
+   case 4:
+      return PIPE_FORMAT_R8G8B8A8_UNORM;
+   case 8:
+      return compressed ? PIPE_FORMAT_DXT1_RGB : PIPE_FORMAT_R16G16B16A16_UNORM;
+   case 16:
+      return compressed ? PIPE_FORMAT_DXT5_RGBA
+                        : PIPE_FORMAT_R32G32B32A32_FLOAT;
+   default:
+      UNREACHABLE("not a sparse format");
+   }
+}
+
+/* PANVK_DEBUG=kbase_diag: complain on stderr about reserved bits that are set.
+ * Bifrost answers them with DATA_INVALID_FAULT. PanProbe looks for the message
+ * ("Invalid field of"), see case_reserved_bits() in fl12_0_exec.c. */
+static void
+check_tex_desc(const struct mali_texture_packed *desc)
+{
+   if (PANVK_DEBUG(KBASE_DIAG)) {
+      pan_unpack(desc, TEXTURE, unused);
+      (void)unused;
+   }
+}
+
+static VkResult
+prepare_sparse_probe(struct panvk_device *dev, struct panvk_image_view *view,
+                     const struct pan_image_view *pview,
+                     const struct pan_ptr *payload, void *probe_desc)
+{
+   struct pan_image_view probe = *pview;
+   struct pan_image image = *pview->planes[0].image;
+   struct pan_image_plane plane = *image.planes[0];
+   struct mali_texture_packed desc;
+
+   assert(pview->planes[0].plane_idx == 0);
+   plane.base += KBASE_SPARSE_RESIDENT * kbase_sparse_arena.slice_size;
+   image.planes[0] = &plane;
+   probe.planes[0].image = &image;
+   probe.format = image.props.format = get_sparse_probe_format(pview->format);
+   for (uint32_t i = 0; i < 4; i++)
+      probe.swizzle[i] = PIPE_SWIZZLE_X + i;
+
+   GENX(pan_sampled_texture_emit)(&probe, &desc, payload);
+   check_tex_desc(&desc);
+#if PAN_ARCH >= 9
+   view->sparse_probe = panvk_sparse_probe_add(dev, &desc);
+   if (!view->sparse_probe)
+      return panvk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+   assert(!(view->descs.tex[0].opaque[7] >> 16));
+   view->descs.tex[0].opaque[7] |= view->sparse_probe << 16;
+#else
+   memcpy(probe_desc, &desc, sizeof(desc));
+#endif
+   return VK_SUCCESS;
 }
 
 static VkResult
@@ -94,9 +167,15 @@ prepare_tex_descs(struct panvk_image_view *view)
       util_format_compose_swizzles(r001, view->pview.swizzle, pview.swizzle);
    }
 #if PAN_ARCH == 7
-   /* v7 requires AFBC reswizzle. */
+   /* v7 requires AFBC reswizzle. With customBorderColorWithoutFormat
+    * enabled, only AFBC images get it (jm-v7 044): the sampler cannot
+    * pre-swizzle a border color without a format, so R/B-swapped formats
+    * do not use AFBC then (panvk_image_can_use_mod()) and keep their native
+    * component order, which the border color matches. */
    else if (!pan_format_is_yuv(view->pview.format) &&
-            pan_afbc_supports_format(PAN_ARCH, view->pview.format))
+            pan_afbc_supports_format(PAN_ARCH, view->pview.format) &&
+            (drm_is_afbc(image->vk.drm_format_mod) ||
+             !dev->vk.enabled_features.customBorderColorWithoutFormat))
       GENX(pan_texture_afbc_reswizzle)(&pview);
 #endif
 
@@ -119,6 +198,23 @@ prepare_tex_descs(struct panvk_image_view *view)
       .size = tex_payload_size * tex_desc_count,
    };
 
+   /* From the first payload on. */
+   uint32_t payload_size = alloc_info.size;
+
+#if PAN_ARCH < 9
+   /* A shader with residency feedback finds the probe descriptor of a view
+    * right in front of its first payload. It cannot tell sparse images from
+    * others, so every sampled view has one: a copy that reads zeros if there
+    * is nothing to probe. */
+   const uint32_t probe_header =
+      dev->vk.enabled_features.shaderResourceResidency &&
+            (view->vk.usage & VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR)
+         ? MAX2(alloc_info.alignment, PANVK_DESCRIPTOR_SIZE)
+         : 0;
+   alloc_info.size += probe_header;
+   alloc_info.alignment = MAX2(alloc_info.alignment, probe_header);
+#endif
+
 #if PAN_ARCH >= 9
    uint32_t storage_payload_size = 0;
    if (has_storage) {
@@ -126,24 +222,54 @@ prepare_tex_descs(struct panvk_image_view *view)
       assert(tex_desc_count == 1);
       storage_payload_size = tex_payload_size;
       alloc_info.size += storage_payload_size;
+      payload_size += storage_payload_size;
    }
 #endif
+
+   const bool probed =
+      image->sparse.range && dev->vk.enabled_features.shaderResourceResidency &&
+      (image->vk.create_flags & VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR) &&
+      (view->vk.usage & VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR);
+   const uint32_t probe_payload_offset = payload_size;
+   if (probed)
+      alloc_info.size += tex_payload_size;
 
    view->mem = panvk_pool_alloc_mem(&dev->mempools.rw, alloc_info);
    if (!panvk_priv_mem_check_alloc(view->mem))
       return panvk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
+   VkResult result = VK_SUCCESS;
    panvk_priv_mem_write_array(view->mem, 0, uint8_t, alloc_info.size, cpu_ptr) {
       struct pan_ptr ptr = {
          .gpu = panvk_priv_mem_dev_addr(view->mem),
          .cpu = cpu_ptr,
       };
 
-#if PAN_ARCH >= 9
+#if PAN_ARCH < 9
+      ptr = pan_ptr_offset(ptr, probe_header);
+      void *probe_desc = (uint8_t *)ptr.cpu - PANVK_DESCRIPTOR_SIZE;
+      if (probe_header && !probed) {
+         struct pan_image_view zero = pview;
+         struct mali_texture_packed desc;
+
+         if (tex_desc_count > 1) {
+            memset(zero.planes, 0, sizeof(zero.planes));
+            zero.planes[0] = view->pview.planes[0];
+            zero.format = vk_format_to_pipe_format(
+               vk_format_get_plane_format(view->vk.view_format, 0));
+         }
+         memset(zero.swizzle, PIPE_SWIZZLE_0, sizeof(zero.swizzle));
+         /* Writes the same payload as the view itself below. */
+         GENX(pan_sampled_texture_emit)(&zero, &desc, &ptr);
+         check_tex_desc(&desc);
+         memcpy(probe_desc, &desc, sizeof(desc));
+      }
+#else
+      void *probe_desc = NULL;
       struct pan_ptr storage_ptr = ptr;
       if (has_storage) {
          uint32_t storage_payload_offset =
-            alloc_info.size - storage_payload_size;
+            probe_payload_offset - storage_payload_size;
          storage_ptr = pan_ptr_offset(storage_ptr, storage_payload_offset);
       }
 #endif
@@ -165,6 +291,11 @@ prepare_tex_descs(struct panvk_image_view *view)
          }
       } else {
          GENX(pan_sampled_texture_emit)(&pview, &view->descs.tex[0], &ptr);
+         if (probed) {
+            struct pan_ptr probe_ptr = pan_ptr_offset(ptr, probe_payload_offset);
+            result = prepare_sparse_probe(dev, view, &pview, &probe_ptr,
+                                          probe_desc);
+         }
 #if PAN_ARCH >= 9
          if (has_storage) {
             struct pan_image_view spview = panvk_storage_pview(view, &pview);
@@ -175,7 +306,22 @@ prepare_tex_descs(struct panvk_image_view *view)
       }
    }
 
-   return VK_SUCCESS;
+   if (PANVK_DEBUG(KBASE_DIAG)) {
+      for (uint32_t i = 0; i < tex_desc_count; i++) {
+         struct mali_texture_packed desc = view->descs.tex[i];
+
+#if PAN_ARCH >= 9
+         /* v9 to v13 ignore the probe index in word 7 (fl12_0_exec). */
+         if (view->sparse_probe && !i)
+            desc.opaque[7] &= 0xffff;
+#endif
+         check_tex_desc(&desc);
+      }
+   }
+
+   if (result != VK_SUCCESS)
+      panvk_pool_free_mem(&view->mem);
+   return result;
 }
 
 #if PAN_ARCH < 9
@@ -232,6 +378,14 @@ prepare_attr_buf_descs(struct panvk_image_view *view)
    struct mali_attribute_buffer_packed *buf = &view->descs.img_attrib_buf[1];
    pan_cast_and_pack(buf, ATTRIBUTE_BUFFER_CONTINUATION_3D, cfg) {
       VkExtent3D extent = view->vk.extent;
+
+      /* As in pan_texture_get_extent(): stores beyond this are dropped. */
+      if (plane_props->modifier == DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED &&
+          util_format_is_compressed(plane_props->format) &&
+          !util_format_is_compressed(view->pview.format)) {
+         extent.width = ALIGN_POT(DIV_ROUND_UP(extent.width, 4), 16);
+         extent.height = DIV_ROUND_UP(extent.height, 4) * 16;
+      }
 
       cfg.s_dimension = extent.width;
       cfg.t_dimension = extent.height;
@@ -421,6 +575,56 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
    else if (view->vk.aspects == VK_IMAGE_ASPECT_DEPTH_BIT)
       view->pview.format = panvk_image_depth_only_pfmt(image);
 
+   if (image->bc_emul && panvk_format_is_bc(view->vk.view_format)) {
+      view->pview.format = panvk_bc_view_pfmt(image, view->vk.view_format);
+      /* The BC6H ASTC shadow (csf-v11/202) is HDR: the flag computed from
+       * the BC view format above must follow the format swap. */
+      view->pview.astc.hdr = util_format_is_astc_hdr(view->pview.format);
+#if PAN_ARCH >= 7
+      /* The BC7 ASTC shadow holds 8-bit texels: narrow decode samples at the
+       * RGBA8 rate. */
+      view->pview.astc.narrow =
+         image->bc_format == VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
+#endif
+      view->pview.planes[0] = (struct pan_image_plane_ref){
+         .image = &image->bc_decoded.image,
+         .plane_idx = 0,
+      };
+
+      if (image->vk.format >= VK_FORMAT_BC4_UNORM_BLOCK &&
+          image->vk.format <= VK_FORMAT_BC5_SNORM_BLOCK &&
+          view->vk.view_format == panvk_bc_other_sign(image->vk.format)) {
+         mesa_logw_once("panvk: first view of the other sign: %s of a %s image, "
+                        "%ux%u, %s",
+                        vk_Format_to_str(view->vk.view_format),
+                        vk_Format_to_str(image->vk.format),
+                        image->vk.extent.width, image->vk.extent.height,
+                        image->bc_sign_layer ? "texels right"
+                        : panvk_bc_sign_views() ||
+                              (image->bc_refused & (PANVK_BC_REFUSED_SPARSE |
+                                                    PANVK_BC_REFUSED_3D))
+                           ? "texels wrong, no repair for this kind of image"
+                           : "texels wrong, PANVK_BC_SIGN_VIEWS=1 repairs it");
+         if (image->bc_sign_layer) {
+            view->pview.format =
+               vk_format_to_pipe_format(panvk_bc_other_sign(image->bc_format));
+            view->pview.first_layer_or_z_slice += image->bc_sign_layer;
+            view->pview.last_layer_or_z_slice += image->bc_sign_layer;
+         }
+      }
+
+      if (view->vk.view_format == VK_FORMAT_BC1_RGB_UNORM_BLOCK ||
+          view->vk.view_format == VK_FORMAT_BC1_RGB_SRGB_BLOCK) {
+         static const unsigned char rgb1[4] = {
+            PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_1,
+         };
+         unsigned char swz[4];
+
+         util_format_compose_swizzles(rgb1, view->pview.swizzle, swz);
+         memcpy(view->pview.swizzle, swz, sizeof(swz));
+      }
+   }
+
    VkImageUsageFlags2KHR tex_usage_mask = VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR;
 
 #if PAN_ARCH >= 9
@@ -466,6 +670,7 @@ panvk_per_arch(DestroyImageView)(VkDevice _device, VkImageView _view,
                                        pAllocator);
    }
 
+   panvk_sparse_probe_remove(device, view->sparse_probe);
    panvk_pool_free_mem(&view->mem);
    vk_image_view_destroy(&device->vk, pAllocator, &view->vk);
 }

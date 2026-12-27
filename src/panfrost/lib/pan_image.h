@@ -31,6 +31,10 @@ struct pan_mod_handler;
 struct pan_image_plane {
    struct pan_image_layout layout;
    uint64_t base;
+
+   /* Added to base for attachment writes: a sparse image can have a second
+    * mapping that drops writes to unbound tiles. */
+   uint64_t store_offset_B;
 };
 
 struct pan_image {

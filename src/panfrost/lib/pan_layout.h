@@ -145,6 +145,11 @@ struct pan_image_layout_constraints {
    /* When true, AFBC/AFRC imports are stricter than they were when those
     * modifiers where introduced. */
    bool strict;
+
+   /* Every level starts at a multiple of 64 KiB and has only whole standard
+    * sparse image blocks (pan_interleaved_64k_tile_size_el()). In the
+    * U-interleaved layout each row of U-tiles of a block is contiguous. */
+   bool sparse_blocks;
 };
 
 /*

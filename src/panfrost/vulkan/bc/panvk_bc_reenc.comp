@@ -1,0 +1,648 @@
+#version 450
+/*
+ * Copyright 2026 PanVK-kbase contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Lossy readback of a BC image that keeps no raw blocks: samples its
+ * ETC2/EAC (or ASTC) shadow and fits new BC blocks to the texels. One
+ * invocation per 4x4 block, tightly encoded into linear block rows.
+ *
+ * Endpoints lie on the principal axis of the block, are refined by least
+ * squares, and every candidate is scored on its quantized palette. BC7 tries
+ * mode 6, then mode 1 (two subsets) for opaque blocks or mode 5 (alpha
+ * indices of its own) for the others.
+ */
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+/* bc_xcode_mode(): 0 BC1 RGB, 1 BC1 RGBA, 2 BC2, 3 BC3, 4/5 BC4 U/S,
+ * 6/7 BC5 U/S, 10 BC7. */
+layout(constant_id = 0) const uint MODE = 0u;
+
+layout(set = 0, binding = 0) uniform texture2DArray shadow;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer OutBuf {
+    uint data[];
+};
+
+layout(push_constant) uniform Registers
+{
+    uvec2 dst;     /* first block of the region */
+    uint row_B;
+    uint slice_B;
+    uint bx0;      /* region origin and size in blocks */
+    uint by0;
+    uint bw;
+    uint bh;
+} registers;
+
+vec4 T[16]; /* texels, 0..255 (SNORM: -127..127) */
+
+uvec2
+addr_mad(uvec2 a, uint m0, uint m1)
+{
+   uint hi, lo, c;
+   umulExtended(m0, m1, hi, lo);
+   a.x = uaddCarry(a.x, lo, c);
+   a.y += hi + c;
+   return a;
+}
+
+/* Ends of the texels in mask along their principal axis. */
+void
+fit_axis(uint mask, vec4 channels, out vec4 a, out vec4 b)
+{
+   vec4 mean = vec4(0.0);
+   float n = 0.0;
+   for (int i = 0; i < 16; i++) {
+      if ((mask & (1u << i)) != 0u) {
+         mean += T[i] * channels;
+         n += 1.0;
+      }
+   }
+   mean /= max(n, 1.0);
+
+   mat4 cov = mat4(0.0);
+   for (int i = 0; i < 16; i++) {
+      if ((mask & (1u << i)) != 0u) {
+         vec4 d = T[i] * channels - mean;
+         cov += outerProduct(d, d);
+      }
+   }
+   vec4 v = cov[0];
+   float diag = cov[0].x;
+   if (cov[1].y > diag) { v = cov[1]; diag = cov[1].y; }
+   if (cov[2].z > diag) { v = cov[2]; diag = cov[2].z; }
+   if (cov[3].w > diag) { v = cov[3]; diag = cov[3].w; }
+   if (diag < 1e-3) {
+      a = mean;
+      b = mean;
+      return;
+   }
+   for (int k = 0; k < 6; k++) {
+      v = cov * v;
+      vec4 m = abs(v);
+      v /= max(max(m.x, m.y), max(m.z, m.w));
+   }
+   v = normalize(v);
+
+   float lo = 0.0, hi = 0.0;
+   for (int i = 0; i < 16; i++) {
+      if ((mask & (1u << i)) != 0u) {
+         float t = dot(T[i] * channels - mean, v);
+         lo = min(lo, t);
+         hi = max(hi, t);
+      }
+   }
+   a = mean + v * lo;
+   b = mean + v * hi;
+}
+
+/* Least-squares ends for the weights w (0 = a, 1 = b). */
+bool
+fit_lsq(uint mask, float w[16], inout vec4 a, inout vec4 b)
+{
+   float aa = 0.0, ab = 0.0, bb = 0.0;
+   vec4 sa = vec4(0.0), sb = vec4(0.0);
+   for (int i = 0; i < 16; i++) {
+      if ((mask & (1u << i)) != 0u) {
+         float t = w[i], u = 1.0 - t;
+         aa += u * u;
+         ab += u * t;
+         bb += t * t;
+         sa += u * T[i];
+         sb += t * T[i];
+      }
+   }
+   float det = aa * bb - ab * ab;
+   if (det < 1e-3)
+      return false;
+   a = (bb * sa - ab * sb) / det;
+   b = (aa * sb - ab * sa) / det;
+   return true;
+}
+
+/* ---- BC1 colour ---- */
+
+vec3
+from_565(uvec3 q)
+{
+   return vec3((q.x << 3) | (q.x >> 2), (q.y << 2) | (q.y >> 4),
+               (q.z << 3) | (q.z >> 2));
+}
+
+/* mask: opaque texels; the others need the three-colour mode. */
+uvec2
+encode_bc1(uint mask)
+{
+   const vec4 rgb = vec4(1.0, 1.0, 1.0, 0.0);
+   const vec3 q_max = vec3(31.0, 63.0, 31.0);
+   const bool three = mask != 0xffffu;
+
+   if (mask == 0u)
+      return uvec2(0u, 0xffffffffu);
+
+   vec4 a, b;
+   uvec2 best = uvec2(0u);
+   float best_err = 1e30;
+   fit_axis(mask, rgb, a, b);
+   for (int pass = 0; pass < 3; pass++) {
+      uvec3 q0 = uvec3(clamp(a.rgb, 0.0, 255.0) / 255.0 * q_max + 0.5);
+      uvec3 q1 = uvec3(clamp(b.rgb, 0.0, 255.0) / 255.0 * q_max + 0.5);
+      uint c0 = (q0.x << 11) | (q0.y << 5) | q0.z;
+      uint c1 = (q1.x << 11) | (q1.y << 5) | q1.z;
+      if (three ? c0 > c1 : c0 < c1) {
+         uint ct = c0; c0 = c1; c1 = ct;
+         uvec3 qt = q0; q0 = q1; q1 = qt;
+      }
+      vec3 e0 = from_565(q0), e1 = from_565(q1);
+      const int levels = three ? 3 : 4;
+      uint idx = 0u;
+      float err = 0.0;
+      float w[16];
+      for (int i = 0; i < 16; i++) {
+         w[i] = 0.0;
+         if ((mask & (1u << i)) == 0u) {
+            idx |= 3u << (2 * i);
+            continue;
+         }
+         float be = 1e30;
+         uint bi = 0u;
+         for (int k = 0; k < levels; k++) {
+            /* c0 == c1 selects the three-colour mode: index 0 only. */
+            if (c0 == c1 && k > 0)
+               break;
+            float t = k < 2 ? float(k)
+                            : (three ? 0.5 : (k == 2 ? 1.0 / 3.0 : 2.0 / 3.0));
+            vec3 d = mix(e0, e1, t) - T[i].rgb;
+            float e = dot(d, d);
+            if (e < be) {
+               be = e;
+               bi = uint(k);
+               w[i] = t;
+            }
+         }
+         idx |= bi << (2 * i);
+         err += be;
+      }
+      if (err < best_err) {
+         best_err = err;
+         best = uvec2(c0 | (c1 << 16), idx);
+      }
+      if (!fit_lsq(mask, w, a, b))
+         break;
+   }
+   return best;
+}
+
+/* ---- BC4 block of channel ch ---- */
+
+uvec2
+encode_bc4(int ch, bool snorm)
+{
+   const float vmin = snorm ? -127.0 : 0.0, vmax = snorm ? 127.0 : 255.0;
+   uvec2 best = uvec2(0u);
+   float best_err = 1e30;
+
+   /* kind 0: eight levels between the ends (e0 > e1). kind 1: six levels
+    * plus the two range limits (e0 <= e1). */
+   for (int kind = 0; kind < 2; kind++) {
+      float lo = vmax, hi = vmin;
+      for (int i = 0; i < 16; i++) {
+         float v = T[i][ch];
+         if (kind == 1 && (v < vmin + 4.0 || v > vmax - 4.0))
+            continue;
+         lo = min(lo, v);
+         hi = max(hi, v);
+      }
+      if (lo > hi) {
+         lo = vmin;
+         hi = vmin;
+      }
+      const float n = kind == 0 ? 7.0 : 5.0;
+
+      for (int pass = 0; pass < 3; pass++) {
+         float r_lo = floor(clamp(lo, vmin, vmax) + 0.5);
+         float r_hi = floor(clamp(hi, vmin, vmax) + 0.5);
+         /* Equal ends always select kind 1. */
+         if (kind == 0 && r_lo >= r_hi)
+            break;
+         float e0 = kind == 0 ? r_hi : r_lo, e1 = kind == 0 ? r_lo : r_hi;
+         float err = 0.0;
+         uvec2 bits = uvec2((uint(int(e0)) & 0xffu) |
+                            ((uint(int(e1)) & 0xffu) << 8), 0u);
+         float w[16];
+         uint in_range = 0u;
+         for (int i = 0; i < 16; i++) {
+            float v = T[i][ch];
+            float t = r_hi > r_lo ? clamp((v - e0) / (e1 - e0), 0.0, 1.0) : 0.0;
+            float k = floor(t * n + 0.5);
+            float d = abs(mix(e0, e1, k / n) - v);
+            uint code = k == 0.0 ? 0u : (k == n ? 1u : uint(k) + 1u);
+            w[i] = k / n;
+            in_range |= 1u << i;
+            if (kind == 1 && v - vmin < d) {
+               d = v - vmin;
+               code = 6u;
+               in_range &= ~(1u << i);
+            }
+            if (kind == 1 && vmax - v < d) {
+               d = vmax - v;
+               code = 7u;
+               in_range &= ~(1u << i);
+            }
+            err += d * d;
+            int pos = 16 + 3 * i;
+            if (pos < 32)
+               bits.x |= code << pos;
+            if (pos >= 32)
+               bits.y |= code << (pos - 32);
+            else if (pos > 29)
+               bits.y |= code >> (32 - pos);
+         }
+         if (err < best_err) {
+            best_err = err;
+            best = bits;
+         }
+         vec4 a, b;
+         if (!fit_lsq(in_range, w, a, b))
+            break;
+         lo = kind == 0 ? b[ch] : a[ch];
+         hi = kind == 0 ? a[ch] : b[ch];
+         if (lo > hi)
+            break;
+      }
+   }
+   return best;
+}
+
+/* ---- BC7 ---- */
+
+/* Two-subset shapes: texel mask of subset 1 | anchor texel << 16. */
+const uint bc7_part2[64] = uint[](
+   0xfccccu, 0xf8888u, 0xfeeeeu, 0xfecc8u, 0xfc880u, 0xffeecu, 0xffec8u, 0xfec80u,
+   0xfc800u, 0xfffecu, 0xffe80u, 0xfe800u, 0xfffe8u, 0xfff00u, 0xffff0u, 0xff000u,
+   0xff710u, 0x2008eu, 0x87100u, 0x208ceu, 0x2008cu, 0x87310u, 0x83100u, 0xf8cceu,
+   0x2088cu, 0x83110u, 0x26666u, 0x2366cu, 0x817e8u, 0x80ff0u, 0x2718eu, 0x2399cu,
+   0xfaaaau, 0xff0f0u, 0x65a5au, 0x833ccu, 0x23c3cu, 0x855aau, 0xf9696u, 0xfa55au,
+   0x273ceu, 0x813c8u, 0x2324cu, 0x23bdcu, 0x26996u, 0xfc33cu, 0xf9966u, 0x60660u,
+   0x60272u, 0x204e4u, 0x64e40u, 0x82720u, 0xfc936u, 0xf936cu, 0x239c6u, 0x2639cu,
+   0xf9336u, 0xf9cc6u, 0xf817eu, 0xfe718u, 0xfccf0u, 0x20fccu, 0x27744u, 0xfee22u
+);
+
+uvec4 g_blk;
+float g_err;
+
+void
+put(int pos, uint v, int n)
+{
+   int w = pos >> 5, s = pos & 31;
+   g_blk[w] |= v << s;
+   if (s + n > 32)
+      g_blk[w + 1] |= v >> (32 - s);
+}
+
+float
+bc7_weight(int k, int bits)
+{
+   return float(bits == 2 ? (k * 85 + 2) >> 2
+                          : (bits == 3 ? (k * 73 + 4) >> 3 : (k * 68 + 8) >> 4));
+}
+
+/* Endpoint fields of n bits plus the low bit p (n = 6: the 7-bit value is
+ * replicated; n = 7 with p < 0: no p-bit). */
+vec4
+bc7_expand(uvec4 q, int n, int p)
+{
+   if (n == 6) {
+      uvec4 v = (q << 1) | uint(p);
+      return vec4((v << 1) | (v >> 6));
+   }
+   return p < 0 ? vec4((q << 1) | (q >> 6)) : vec4((q << 1) | uint(p));
+}
+
+uvec4
+bc7_quant(vec4 e, int n, int p)
+{
+   e = clamp(e, 0.0, 255.0);
+   if (n == 6)
+      e = (e * 127.0 / 255.0 - float(p)) / 2.0;
+   else
+      e = p < 0 ? e * 127.0 / 255.0 : (e - float(p)) / 2.0;
+   return uvec4(clamp(e + 0.5, 0.0, n == 6 ? 63.0 : 127.0));
+}
+
+/* Quantize both ends with the p-bits that hold them best. shared_p: one p-bit
+ * for the two (mode 1); pbit false: none (mode 5). */
+void
+bc7_ends(vec4 a, vec4 b, vec4 channels, int n, bool pbit, bool shared_p,
+         out uvec4 q0, out uvec4 q1, out ivec2 p, out vec4 e0, out vec4 e1)
+{
+   if (!pbit) {
+      p = ivec2(0);
+      q0 = bc7_quant(a, n, -1);
+      q1 = bc7_quant(b, n, -1);
+      e0 = bc7_expand(q0, n, -1);
+      e1 = bc7_expand(q1, n, -1);
+      return;
+   }
+   uvec4 a0 = bc7_quant(a, n, 0), a1 = bc7_quant(a, n, 1);
+   uvec4 b0 = bc7_quant(b, n, 0), b1 = bc7_quant(b, n, 1);
+   vec4 x0 = bc7_expand(a0, n, 0), x1 = bc7_expand(a1, n, 1);
+   vec4 y0 = bc7_expand(b0, n, 0), y1 = bc7_expand(b1, n, 1);
+   a = clamp(a, 0.0, 255.0) * channels;
+   b = clamp(b, 0.0, 255.0) * channels;
+   vec4 d0 = x0 * channels - a, d1 = x1 * channels - a;
+   vec4 f0 = y0 * channels - b, f1 = y1 * channels - b;
+   vec2 gain = vec2(dot(d0, d0) - dot(d1, d1), dot(f0, f0) - dot(f1, f1));
+   if (shared_p)
+      gain = vec2(gain.x + gain.y);
+   p = ivec2(gain.x > 0.0 ? 1 : 0, gain.y > 0.0 ? 1 : 0);
+   q0 = p.x != 0 ? a1 : a0;
+   e0 = p.x != 0 ? x1 : x0;
+   q1 = p.y != 0 ? b1 : b0;
+   e1 = p.y != 0 ? y1 : y0;
+}
+
+/* Fit one subset. Results: field values and p-bits of the best pass, the
+ * indices of its texels (4 bits each, added to idx), and the squared error
+ * over channels. */
+float
+bc7_subset(uint mask, vec4 channels, int n, bool pbit, bool shared_p, int bits,
+           out uvec4 q0, out uvec4 q1, out ivec2 p, inout uvec2 idx)
+{
+   const float top = float((1 << bits) - 1);
+   float best = 1e30;
+   uvec2 best_idx = uvec2(0u);
+   vec4 a, b;
+
+   fit_axis(mask, channels, a, b);
+   [[dont_unroll]] for (int pass = 0; pass < 2; pass++) {
+      uvec4 c0, c1;
+      ivec2 cp;
+      vec4 e0, e1;
+      bc7_ends(a, b, channels, n, pbit, shared_p, c0, c1, cp, e0, e1);
+
+      const vec4 axis = (e1 - e0) * channels;
+      const float len2 = dot(axis, axis);
+      const float inv = len2 > 0.0 ? top / len2 : 0.0;
+      float err = 0.0, aa = 0.0, ab = 0.0, bb = 0.0;
+      vec4 sa = vec4(0.0), sb = vec4(0.0);
+      uvec2 ci = uvec2(0u);
+      [[dont_unroll]] for (int i = 0; i < 16; i++) {
+         if ((mask & (1u << i)) == 0u)
+            continue;
+         const vec4 t = T[i];
+         const int k = int(clamp(dot(t - e0, axis) * inv + 0.5, 0.0, top));
+         const float w = bc7_weight(k, bits);
+         const vec4 d =
+            (floor((e0 * (64.0 - w) + e1 * w + 32.0) / 64.0) - t) * channels;
+         err += dot(d, d);
+         const float v = w / 64.0, u = 1.0 - v;
+         aa += u * u;
+         ab += u * v;
+         bb += v * v;
+         sa += u * t;
+         sb += v * t;
+         if (i < 8)
+            ci.x |= uint(k) << (4 * i);
+         else
+            ci.y |= uint(k) << (4 * i - 32);
+      }
+      if (err < best) {
+         best = err;
+         best_idx = ci;
+         q0 = c0;
+         q1 = c1;
+         p = cp;
+      }
+      const float det = aa * bb - ab * ab;
+      if (det < 1e-3)
+         break;
+      a = (bb * sa - ab * sb) / det;
+      b = (aa * sb - ab * sa) / det;
+   }
+   idx |= best_idx;
+   return best;
+}
+
+uint
+bc7_index(uvec2 idx, int i)
+{
+   return ((i < 8 ? idx.x : idx.y) >> (4 * (i & 7))) & 15u;
+}
+
+/* The top index bit of a subset's anchor texel is not stored: swap the ends
+ * when it is set. */
+void
+bc7_anchor(uint mask, int anchor, int bits, inout uvec4 q0, inout uvec4 q1,
+           inout ivec2 p, inout uvec2 idx)
+{
+   if (bc7_index(idx, anchor) < (1u << (bits - 1)))
+      return;
+   uvec4 q = q0; q0 = q1; q1 = q;
+   p = p.yx;
+   /* Indices are all ones at the far end: invert those of the subset. */
+   uvec2 m = uvec2(mask & 0xffu, (mask >> 8) & 0xffu);
+   m = (m | (m << 12)) & 0x000f000fu;
+   m = (m | (m << 6)) & 0x03030303u;
+   m = (m | (m << 3)) & 0x11111111u;
+   idx ^= m * ((1u << bits) - 1u);
+}
+
+void
+bc7_put_indices(int pos, int bits, int anchor2, uvec2 idx)
+{
+   [[dont_unroll]] for (int i = 0; i < 16; i++) {
+      int n = i == 0 || i == anchor2 ? bits - 1 : bits;
+      put(pos, bc7_index(idx, i), n);
+      pos += n;
+   }
+}
+
+void
+bc7_mode6()
+{
+   uvec4 q0, q1;
+   ivec2 p;
+   uvec2 idx = uvec2(0u);
+   g_err = bc7_subset(0xffffu, vec4(1.0), 7, true, false, 4, q0, q1, p, idx);
+   bc7_anchor(0xffffu, 0, 4, q0, q1, p, idx);
+   g_blk = uvec4(0u);
+   put(0, 0x40u, 7);
+   for (int c = 0; c < 4; c++) {
+      put(7 + 14 * c, q0[c], 7);
+      put(14 + 14 * c, q1[c], 7);
+   }
+   put(63, uint(p.x), 1);
+   put(64, uint(p.y), 1);
+   bc7_put_indices(65, 4, -1, idx);
+}
+
+/* Opaque, two subsets: the shape nearest to a split at the mean of the
+ * principal axis. */
+void
+bc7_mode1()
+{
+   const vec4 rgb = vec4(1.0, 1.0, 1.0, 0.0);
+   vec4 a, b, mean = vec4(0.0);
+   fit_axis(0xffffu, rgb, a, b);
+   for (int i = 0; i < 16; i++)
+      mean += T[i] / 16.0;
+   uint want = 0u;
+   for (int i = 0; i < 16; i++)
+      if (dot((T[i] - mean) * rgb, b - a) > 0.0)
+         want |= 1u << i;
+   int shape = 0, bd = 99;
+   for (int k = 0; k < 64; k++) {
+      int d = bitCount((bc7_part2[k] & 0xffffu) ^ want);
+      d = min(d, 16 - d);
+      if (d < bd) {
+         bd = d;
+         shape = k;
+      }
+   }
+
+   uvec4 q0[2], q1[2];
+   ivec2 p[2];
+   uvec2 idx = uvec2(0u);
+   const uint mask1 = bc7_part2[shape] & 0xffffu;
+   const int anchor2 = int(bc7_part2[shape] >> 16);
+   float err = 0.0;
+   for (int s = 0; s < 2; s++) {
+      uint mask = s == 1 ? mask1 : (~mask1 & 0xffffu);
+      err += bc7_subset(mask, rgb, 6, true, true, 3, q0[s], q1[s], p[s], idx);
+      bc7_anchor(mask, s == 1 ? anchor2 : 0, 3, q0[s], q1[s], p[s], idx);
+   }
+   for (int i = 0; i < 16; i++)
+      err += (255.0 - T[i].a) * (255.0 - T[i].a);
+   if (err >= g_err)
+      return;
+   g_err = err;
+   g_blk = uvec4(0u);
+   put(0, 2u, 2);
+   put(2, uint(shape), 6);
+   for (int c = 0; c < 3; c++)
+      for (int s = 0; s < 2; s++) {
+         put(8 + 24 * c + 12 * s, q0[s][c], 6);
+         put(14 + 24 * c + 12 * s, q1[s][c], 6);
+      }
+   put(80, uint(p[0].x), 1);
+   put(81, uint(p[1].x), 1);
+   bc7_put_indices(82, 3, anchor2, idx);
+}
+
+/* One subset, alpha with its own ends and indices. */
+void
+bc7_mode5()
+{
+   const vec4 rgb = vec4(1.0, 1.0, 1.0, 0.0);
+   uvec4 q0, q1;
+   ivec2 p = ivec2(0);
+   uvec2 idx = uvec2(0u), aidx = uvec2(0u);
+   float err = bc7_subset(0xffffu, rgb, 7, false, false, 2, q0, q1, p, idx);
+   bc7_anchor(0xffffu, 0, 2, q0, q1, p, idx);
+
+   float lo = 255.0, hi = 0.0;
+   for (int i = 0; i < 16; i++) {
+      lo = min(lo, T[i].a);
+      hi = max(hi, T[i].a);
+   }
+   lo = floor(lo + 0.5);
+   hi = floor(hi + 0.5);
+   uvec4 a0 = uvec4(uint(lo)), a1 = uvec4(uint(hi));
+   for (int i = 0; i < 16; i++) {
+      float t = hi > lo ? clamp((T[i].a - lo) / (hi - lo), 0.0, 1.0) : 0.0;
+      int k = int(t * 3.0 + 0.5);
+      if (i < 8)
+         aidx.x |= uint(k) << (4 * i);
+      else
+         aidx.y |= uint(k) << (4 * i - 32);
+      float w = bc7_weight(k, 2);
+      float d = floor((lo * (64.0 - w) + hi * w + 32.0) / 64.0) - T[i].a;
+      err += d * d;
+   }
+   bc7_anchor(0xffffu, 0, 2, a0, a1, p, aidx);
+   if (err >= g_err)
+      return;
+   g_err = err;
+   g_blk = uvec4(0u);
+   put(0, 0x20u, 8);
+   for (int c = 0; c < 3; c++) {
+      put(8 + 14 * c, q0[c], 7);
+      put(15 + 14 * c, q1[c], 7);
+   }
+   put(50, a0.x, 8);
+   put(58, a1.x, 8);
+   bc7_put_indices(66, 2, -1, idx);
+   bc7_put_indices(97, 2, -1, aidx);
+}
+
+uvec4
+encode_bc7()
+{
+   bool solid = true;
+   for (int i = 0; i < 16; i++)
+      solid = solid && T[i].a >= 253.5;
+   bc7_mode6();
+   if (solid)
+      bc7_mode1();
+   else
+      bc7_mode5();
+   return g_blk;
+}
+
+void
+main()
+{
+   uvec3 id = gl_GlobalInvocationID;
+   if (id.x >= registers.bw || id.y >= registers.bh)
+      return;
+
+   const bool snorm = MODE == 5u || MODE == 7u;
+   const ivec2 size = textureSize(shadow, 0).xy;
+   const ivec2 org = ivec2(registers.bx0 + id.x, registers.by0 + id.y) * 4;
+   uint opaque = 0u;
+   for (int i = 0; i < 16; i++) {
+      /* Blocks at the edge of a small mip repeat the last texel. */
+      ivec2 p = min(org + ivec2(i & 3, i >> 2), size - 1);
+      T[i] = texelFetch(shadow, ivec3(p, id.z), 0) * (snorm ? 127.0 : 255.0);
+      if (T[i].a >= 127.5)
+         opaque |= 1u << i;
+   }
+
+   uvec4 blk = uvec4(0u);
+   if (MODE == 0u) {
+      blk.xy = encode_bc1(0xffffu);
+   } else if (MODE == 1u) {
+      blk.xy = encode_bc1(opaque);
+   } else if (MODE == 2u) {
+      for (int i = 0; i < 16; i++)
+         blk[i >> 3] |= uint(clamp(T[i].a / 17.0, 0.0, 15.0) + 0.5) << (4 * (i & 7));
+      blk.zw = encode_bc1(0xffffu);
+   } else if (MODE == 3u) {
+      blk.xy = encode_bc4(3, false);
+      blk.zw = encode_bc1(0xffffu);
+   } else if (MODE <= 7u) {
+      blk.xy = encode_bc4(0, snorm);
+      if (MODE >= 6u)
+         blk.zw = encode_bc4(1, snorm);
+   } else {
+      blk = encode_bc7();
+   }
+
+   const bool wide = MODE != 0u && MODE != 1u && MODE != 4u && MODE != 5u;
+   OutBuf o = OutBuf(addr_mad(addr_mad(registers.dst, id.z, registers.slice_B),
+                              id.y, registers.row_B));
+   const uint w = id.x * (wide ? 4u : 2u);
+   o.data[w] = blk.x;
+   o.data[w + 1u] = blk.y;
+   if (wide) {
+      o.data[w + 2u] = blk.z;
+      o.data[w + 3u] = blk.w;
+   }
+}

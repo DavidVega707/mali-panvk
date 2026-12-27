@@ -181,6 +181,7 @@ panvk_utrace_capture_data(struct u_trace *ut, void *cs, void *dst_buffer,
                     cs_info->capture_data_wait_for_ts);
 }
 
+
 VkResult
 panvk_per_arch(utrace_context_init)(struct panvk_device *dev)
 {
@@ -190,6 +191,7 @@ panvk_per_arch(utrace_context_init)(struct panvk_device *dev)
                         panvk_utrace_record_ts, panvk_utrace_read_ts,
                         panvk_utrace_capture_data, panvk_utrace_get_data,
                         panvk_utrace_delete_flush_data);
+
 
    simple_mtx_init(&dev->utrace.copy_buf_heap_lock, mtx_plain);
 
@@ -266,7 +268,7 @@ panvk_per_arch(utrace_clone_init_builder)(struct cs_builder *b,
                                           struct panvk_utrace_clone_cs_ctx *ctx)
 {
    const struct drm_panthor_csif_info *csif_info =
-      panthor_kmod_get_csif_props(dev->kmod.dev);
+      panvk_get_csif_props(dev);
    const struct cs_builder_conf builder_conf = {
       .nr_registers = csif_info->cs_reg_count,
       .nr_kernel_registers = MAX2(csif_info->unpreserved_cs_reg_count, 4),

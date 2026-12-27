@@ -79,13 +79,18 @@ pan_nir_load_va_desc(nir_builder *b, unsigned num_components, unsigned bit_size,
 }
 
 static inline nir_def *
-pan_nir_load_va_buf_cvt(nir_builder *b, nir_def *handle, nir_alu_type reg_type)
+pan_nir_load_va_buf_cvt(nir_builder *b, nir_def *handle, nir_alu_type reg_type,
+                        unsigned arch)
 {
    /* Dword 7 of the buffer descriptor type is unused by hardware and is
     * reserved for software to do whatever it wants with it.  By convention,
     * we place the conversion in dw7 so that we can fetch it from the shader.
     */
    nir_def *cvt = pan_nir_load_va_desc(b, 1, 32, handle, 7 * 4);
+
+   /* v9/v10 also keep PAN_VA_BUF_CVT_NO_ALPHA there. */
+   if (arch < 11)
+      cvt = nir_iand_imm(b, cvt, ~PAN_VA_BUF_CVT_NO_ALPHA);
 
    /* In case of a NullDescriptor, the loaded all-zeroes conversion descriptor
     * is invalid and cannot be used.
@@ -212,6 +217,7 @@ bool pan_nir_lower_var_special_pan(nir_shader *shader);
 bool pan_nir_lower_noperspective_vs(nir_shader *shader);
 
 bool pan_nir_lower_vs_inputs(nir_shader *shader);
+bool pan_nir_lower_vs_inputs_poly(nir_shader *shader, uint64_t gpu_id);
 
 bool pan_nir_lower_vs_outputs(nir_shader *shader, unsigned arch,
                               const struct pan_varying_layout *varying_layout,

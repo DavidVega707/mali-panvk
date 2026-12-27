@@ -11,9 +11,11 @@
 #include "vk_buffer.h"
 
 struct panvk_priv_bo;
+struct panvk_sparse_range;
 
 struct panvk_buffer {
    struct vk_buffer vk;
+   struct panvk_sparse_range *sparse; /* kbase only */
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_buffer, vk.base, VkBuffer,

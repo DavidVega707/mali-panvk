@@ -253,7 +253,7 @@ get_tiled_or_linear_att_mem_props(struct pan_image_plane_ref pref,
    const unsigned surf_idx =
       image->props.dim == MALI_TEXTURE_DIMENSION_3D ? layer_or_z_slice : 0;
 
-   *base = plane->base + slayout->offset_B +
+   *base = plane->base + plane->store_offset_B + slayout->offset_B +
            (array_idx * plane->layout.array_stride_B) +
            (surf_idx * slayout->tiled_or_linear.surface_stride_B);
    *row_stride = slayout->tiled_or_linear.row_stride_B;

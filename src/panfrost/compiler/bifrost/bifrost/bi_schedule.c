@@ -194,6 +194,11 @@ bi_is_sched_barrier(bi_instr *I)
    case BI_OPCODE_BARRIER:
    case BI_OPCODE_DISCARD_F32:
       return true;
+   case BI_OPCODE_NOP:
+      /* begin_invocation_interlock: without registers or a message nothing
+       * else keeps it in front of the critical section.
+       */
+      return I->flow == VA_FLOW_WAIT;
    default:
       return false;
    }
@@ -810,8 +815,10 @@ bi_reads_t(bi_instr *ins, unsigned src)
    case BI_OPCODE_ST_TILE:
    case BI_OPCODE_TEXC:
    case BI_OPCODE_TEXC_DUAL:
-      return src != 2;
    case BI_OPCODE_BLEND:
+      /* The descriptor is src 3 behind a staging source (ST_CVT, ST_TILE,
+       * TEXC): a same-tuple FMA result there is an invalid encoding
+       * (INSTR_INVALID_ENC). src 2 stays excluded as before. */
       return src != 2 && src != 3;
 
    /* +JUMP can't read the offset from T */
@@ -1788,6 +1795,14 @@ bi_apply_constant_modifiers(struct bi_const_state *consts, uint64_t *pairs,
    return constant_count;
 }
 
+/* The start of a fragment shader interlock critical section */
+
+static bool
+bi_begins_interlock(const bi_instr *I)
+{
+   return I && I->op == BI_OPCODE_NOP && I->flow == VA_FLOW_WAIT;
+}
+
 /* Schedule a single clause. If no instructions remain, return NULL. */
 
 static bi_clause *
@@ -1802,6 +1817,13 @@ bi_schedule_clause(bi_context *ctx, bi_block *block, struct bi_worklist st,
 
    /* TODO: Decide flow control better */
    clause->flow_control = BIFROST_FLOW_NBTB;
+
+   const bool interlock =
+      ctx->stage == MESA_SHADER_FRAGMENT &&
+      (ctx->nir->info.fs.pixel_interlock_ordered ||
+       ctx->nir->info.fs.pixel_interlock_unordered ||
+       ctx->nir->info.fs.sample_interlock_ordered ||
+       ctx->nir->info.fs.sample_interlock_unordered);
 
    /* The last clause can only write one instruction, so initialize that */
    struct bi_reg_state reg_state = {};
@@ -1847,6 +1869,15 @@ bi_schedule_clause(bi_context *ctx, bi_block *block, struct bi_worklist st,
                                  live_after_temp, true);
       tuple->add = tuple_state.add;
 
+      /* Hold the critical section until every older fragment of the pixel has
+       * passed its ATEST and BLEND, the wait LD_TILE uses for framebuffer
+       * fetch.
+       */
+      if (bi_begins_interlock(tuple->add) || bi_begins_interlock(tuple->fma)) {
+         clause->dependencies |= (1 << BIFROST_SLOT_ELDEST_DEPTH) |
+                                 (1 << BIFROST_SLOT_ELDEST_COLOUR);
+      }
+
       /* Update liveness from the new instructions */
       if (tuple->add)
          *live = bi_postra_liveness_ins(*live, tuple->add);
@@ -1865,6 +1896,16 @@ bi_schedule_clause(bi_context *ctx, bi_block *block, struct bi_worklist st,
 
          clause->message_type = bi_message_type_for_instr(tuple->add);
          clause->message = tuple->add;
+
+         /* ATEST and BLEND release the younger fragments, so the memory
+          * accesses of the critical section must have landed by then. All of
+          * them use slot 0, see bi_choose_scoreboard_slot().
+          */
+         if (interlock && (tuple->add->op == BI_OPCODE_ATEST ||
+                           tuple->add->op == BI_OPCODE_ZS_EMIT ||
+                           tuple->add->op == BI_OPCODE_ST_TILE ||
+                           tuple->add->op == BI_OPCODE_BLEND))
+            clause->dependencies |= (1 << 0);
 
          /* We don't need to set dependencies for blend shaders
           * because the BLEND instruction in the fragment

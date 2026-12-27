@@ -28,6 +28,9 @@ struct panvk_image_view {
 
    struct panvk_priv_mem mem;
 
+   /* v9+: index of the residency probe descriptor, 0 if there is none. */
+   uint32_t sparse_probe;
+
    struct {
       union {
          struct mali_texture_packed tex[PANVK_MAX_PLANES];
