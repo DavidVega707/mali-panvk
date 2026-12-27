@@ -243,8 +243,14 @@ panvk_crc_exec_subqueue(uint32_t dst_mask)
    return dst_mask ? u_bit_scan(&dst_mask) : PANVK_SUBQUEUE_COMPUTE;
 }
 
+struct panvk_crc_inval_range {
+   uint64_t addr;
+   uint64_t stride;
+   uint32_t layer_count;
+};
+
 struct panvk_cs_crc_deps {
-   const uint64_t *addrs;
+   const struct panvk_crc_inval_range *ranges;
    uint32_t count;
    uint32_t src_subqueue_mask;
    uint32_t dst_subqueue_mask;
@@ -263,6 +269,7 @@ struct panvk_cs_deps {
       bool conditional;
       enum mali_cs_condition cond;
       struct cs_index cond_value;
+      struct panvk_cache_flush_info cache_flush;
    } dst[PANVK_SUBQUEUE_COUNT];
 
    struct panvk_cs_crc_deps crc;
@@ -597,6 +604,15 @@ struct panvk_cmd_buffer {
       struct panvk_push_constant_state push_constants;
       struct panvk_cs_state cs[PANVK_SUBQUEUE_COUNT];
       struct panvk_tls_state tls;
+      /* VS -> TCS storage on the VT queue, valid until command buffer reset. */
+      struct {
+         uint64_t gpu;
+         uint32_t bytes;
+         struct {
+            uint32_t direct, indexed, indirect, pulled, waits, grows, hits;
+            uint64_t requested, reserved, records, saved;
+         } stats;
+      } tess_input;
       bool contains_timestamp_queries;
       bool uses_poly_heap;
       bool frag_ro_l1_clean;
@@ -1077,10 +1093,12 @@ cs_emit_layer_fragment_state(struct cs_builder *b, struct cs_index fbd_ptr)
 }
 #endif /* PAN_ARCH >= 14 */
 
-void panvk_per_arch(collect_crc_invalidation_deps)(const VkDependencyInfo *info,
-                                                   struct panvk_cs_deps *deps,
-                                                   uint64_t *crc_addrs);
+void panvk_per_arch(collect_crc_invalidation_deps)(
+   const VkDependencyInfo *info, struct panvk_cs_deps *deps,
+   struct panvk_crc_inval_range *crc_ranges);
 void panvk_per_arch(cmd_invalidate_crc)(struct cs_builder *b,
                                         uint64_t crc_header_addr);
+void panvk_per_arch(cmd_invalidate_crc_range)(
+   struct cs_builder *b, struct panvk_crc_inval_range range);
 
 #endif /* PANVK_CMD_BUFFER_H */

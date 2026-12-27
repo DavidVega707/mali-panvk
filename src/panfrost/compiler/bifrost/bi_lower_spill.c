@@ -90,8 +90,21 @@ lower_mem_phi(struct lower_spill_ctx *ctx, bi_instr *I, uint32_t tls_base)
 }
 
 static void
-assign_tls_locations(struct lower_spill_ctx *ctx) {
+assign_tls_locations(struct lower_spill_ctx *ctx, uint32_t tls_base)
+{
+   bool pack = ctx->shader->arch >= 10 && !(tls_base & 15);
+   unsigned count[5] = {0};
+
    bi_foreach_instr_global(ctx->shader, I) {
+      /* Out of SSA, a memory phi reads the width of its destination. */
+      if (pack && I->op == BI_OPCODE_PHI) {
+         bi_foreach_ssa_src(I, s) {
+            if (I->src[s].memory &&
+                ctx->sizes[I->src[s].value] != ctx->sizes[I->dest[0].value])
+               pack = false;
+         }
+      }
+
       bi_foreach_ssa_dest(I, d) {
          bi_index dst = I->dest[d];
          if (!dst.memory)
@@ -106,6 +119,54 @@ assign_tls_locations(struct lower_spill_ctx *ctx) {
          ctx->spill_count = ALIGN_POT(ctx->spill_count, alignment);
          ctx->tls_loc[dst.value] = ctx->spill_count;
          ctx->spill_count += 4 * size;
+
+         if (pack) {
+            if (size && size < ARRAY_SIZE(count))
+               count[size]++;
+            else
+               pack = false;
+         }
+      }
+   }
+
+   if (!pack)
+      return;
+
+   /* Valhall packed TLS accesses cannot straddle a 16-byte line.
+    * Lay out vec4 and vec3 first, then pairs, then scalars. Each vec3
+    * can also accommodate one scalar at byte 12. Keep the old offsets
+    * unless this saves at least one line after RA rounds up the size.
+    */
+   unsigned next[5] = {0};
+   next[3] = 16 * count[4];
+   next[2] = next[3] + 16 * count[3];
+   next[1] = next[2] + 8 * count[2];
+   unsigned scalars = count[1] - MIN2(count[1], count[3]);
+   if (ALIGN_POT(next[1] + 4 * scalars, 16) >= ALIGN_POT(ctx->spill_count, 16))
+      return;
+
+   unsigned hole = next[3] + 12;
+   const unsigned hole_end = next[2];
+   ctx->spill_count = 0;
+
+   bi_foreach_instr_global(ctx->shader, I) {
+      bi_foreach_ssa_dest(I, d) {
+         bi_index dst = I->dest[d];
+         if (!dst.memory)
+            continue;
+
+         unsigned size = ctx->sizes[dst.value];
+         unsigned offset;
+         if (size == 1 && hole < hole_end) {
+            offset = hole;
+            hole += 16;
+         } else {
+            offset = next[size];
+            next[size] += size == 3 ? 16 : 4 * size;
+         }
+
+         ctx->tls_loc[dst.value] = offset;
+         ctx->spill_count = MAX2(ctx->spill_count, offset + 4 * size);
       }
    }
 }
@@ -127,7 +188,7 @@ bi_lower_spill(bi_context* ctx, uint32_t tls_base) {
       .spill_count = 0,
    };
 
-   assign_tls_locations(&lctx);
+   assign_tls_locations(&lctx, tls_base);
 
    /* Before adding SSA values, lower phi sizes. */
    bi_foreach_instr_global_safe(ctx, I) {

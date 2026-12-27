@@ -217,7 +217,7 @@ os_get_android_option_uncached(const char *name)
 
 /* Cache every answer, "not set" included: some options are read per shader, and each miss probes
  * debug./vendor./mesa. properties (vendor.* denials spam the log). */
-#define OS_ANDROID_OPTION_CACHE_SIZE 64
+#define OS_ANDROID_OPTION_CACHE_SIZE 256
 static struct {
    char *name;
    char *value;

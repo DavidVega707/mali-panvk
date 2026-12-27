@@ -276,6 +276,11 @@ struct pan_kmod_dev_props {
     */
    bool is_io_coherent;
 
+   /* BOs with WB_MMAP and IO_COHERENT can be allocated although the device as
+    * a whole is not IO coherent. Such an allocation fails if the kernel does
+    * not make it coherent. */
+   bool cached_coherent_bos;
+
    /* Bitmask encoding the available GPU page sizes */
    uint64_t pgsize_bitmap;
 };

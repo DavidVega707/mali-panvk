@@ -10,6 +10,8 @@
 #include "panvk_event.h"
 #include "panvk_mempool.h"
 
+#include "util/cache_ops.h"
+
 #include "vk_log.h"
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -77,10 +79,21 @@ panvk_per_arch(GetEventStatus)(VkDevice _device, VkEvent _event)
    return VK_EVENT_SET;
 }
 
+static void
+panvk_event_order_host_writes(void)
+{
+   if (util_has_cache_ops())
+      util_post_flush_inval_fence();
+   else
+      __sync_synchronize();
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 panvk_per_arch(SetEvent)(VkDevice _device, VkEvent _event)
 {
    VK_FROM_HANDLE(panvk_event, event, _event);
+
+   panvk_event_order_host_writes();
 
    panvk_priv_mem_write_array(event->syncobjs, 0, struct panvk_cs_sync32,
                               PANVK_SUBQUEUE_COUNT, syncobjs) {
@@ -95,6 +108,8 @@ VKAPI_ATTR VkResult VKAPI_CALL
 panvk_per_arch(ResetEvent)(VkDevice _device, VkEvent _event)
 {
    VK_FROM_HANDLE(panvk_event, event, _event);
+
+   panvk_event_order_host_writes();
 
    panvk_priv_mem_write_array(event->syncobjs, 0, struct panvk_cs_sync32,
                               PANVK_SUBQUEUE_COUNT, syncobjs) {

@@ -1381,21 +1381,57 @@ v9_store_record(nir_builder *b, nir_def *base, nir_def *byte, nir_def *val)
    }
 }
 
+struct v9_record_state {
+   struct panvk_shader_variant *variant;
+   nir_def *vertex;
+};
+
+/* Keep the record number dense. Only attribute fetches and the application's
+ * vertex ID see the index. Global attribute offset / first_vertex still add
+ * baseVertex exactly once, as on the non-pulling path. */
+static nir_def *
+v9_pull_vertex(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *raw = nir_load_raw_vertex_id(&b);
+   nir_def *ib = load_sysval(&b, graphics, 64, gs_io.pull_ib);
+   nir_def *size = load_sysval(&b, graphics, 32, gs_io.pull_size);
+   nir_push_if(&b, nir_ine_imm(&b, ib, 0));
+   nir_def *addr = nir_iadd(&b, ib, nir_u2u64(&b, nir_imul(&b, raw, size)));
+   nir_push_if(&b, nir_ieq_imm(&b, size, 2));
+   nir_def *short_idx = nir_u2u32(&b, nir_load_global(&b, 1, 16, addr, .align_mul = 2));
+   nir_push_else(&b, NULL);
+   nir_def *long_idx = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+   nir_def *idx = nir_if_phi(&b, short_idx, long_idx);
+   nir_pop_if(&b, NULL);
+   nir_def *vertex = nir_if_phi(&b, idx, raw);
+   nir_progress(true, impl, nir_metadata_none);
+   return vertex;
+}
+
 static bool
 v9_lower_vs_to_record(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   const struct panvk_shader_variant *v = data;
+   const struct v9_record_state *st = data;
+   const struct panvk_shader_variant *v = st->variant;
 
    switch (intr->intrinsic) {
+   case nir_intrinsic_load_attr_pan:
+      if (!st->vertex)
+         return false;
+      nir_src_rewrite(&intr->src[0], st->vertex);
+      return true;
    case nir_intrinsic_load_vertex_id:
       b->cursor = nir_before_instr(&intr->instr);
       nir_def_replace(&intr->def,
-                      nir_iadd(b, nir_load_raw_vertex_id(b),
+                      nir_iadd(b, st->vertex ? st->vertex : nir_load_raw_vertex_id(b),
                                load_sysval(b, graphics, 32, vs.first_vertex)));
       return true;
    case nir_intrinsic_load_vertex_id_zero_base:
       b->cursor = nir_before_instr(&intr->instr);
-      nir_def_replace(&intr->def, nir_load_raw_vertex_id(b));
+      nir_def_replace(&intr->def, st->vertex ? st->vertex : nir_load_raw_vertex_id(b));
       return true;
    case nir_intrinsic_store_output:
       break;
@@ -1455,8 +1491,13 @@ v9_lower_vs_for_gs(nir_shader *nir, struct panvk_shader_variant *variant)
    nir_shader_intrinsics_pass(nir, v9_collect_vs_outputs, nir_metadata_all, &written);
    variant->gs.rec_stride = v9_gs_record_layout(written, variant->gs.rec_offsets);
    variant->gs.vs_for_gs = true;
+   struct v9_record_state st = {.variant = variant};
+   if (variant->gs.tess_pull) {
+      NIR_PASS(_, nir, pan_nir_lower_vs_inputs);
+      st.vertex = v9_pull_vertex(nir);
+   }
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, v9_lower_vs_to_record,
-            nir_metadata_control_flow, variant);
+            nir_metadata_control_flow, &st);
    nir->info.outputs_written = 0;
 }
 
@@ -1826,9 +1867,17 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
    }
 
    /* Pad the total to the 64-bit-aligned FAU count; it's used to initialize the
-    * RSD in pan_shader_prepare_rsd().
+    * RSD in pan_shader_prepare_rsd(). The padding is a zero constant, so every
+    * word past the reserved range stays a constant or a pushed UBO word
+    * (copy_pushed_ubos).
     */
-   shader->info.fau.count = shader->fau.total_count * 2;
+   while (shader->info.fau.count < shader->fau.total_count * 2)
+      pan_fau_emit_const(&shader->info.fau, 0);
+
+   pan_fau_foreach_reloc(&shader->info.fau, w) {
+      shader->fau.pushed_ubos = true;
+      break;
+   }
 
 #if PAN_ARCH < 9
    /* Patch the descriptor count */
@@ -2513,6 +2562,23 @@ panvk_vs_xfb_passthrough(const nir_shader *nir)
           panvk_gs_xfb_table(nir->xfb_info, table) > 0;
 }
 
+#if PAN_ARCH >= 10
+/* Constant reads from a shader's dynamic uniform buffers move to the FAU
+ * unless PANVK_DEBUG=no_push_ubo is set (or Kraid is active for this stage,
+ * since Kraid asserts reserved == 0). */
+static uint32_t
+pushable_dyn_ubos(mesa_shader_stage stage,
+                  const struct panvk_shader_desc_info *desc_info)
+{
+   if (PANVK_DEBUG(NO_PUSH_UBO) || desc_info->dyn_bufs_start >= 32 ||
+       pan_use_kraid(PAN_ARCH, stage, false))
+      return 0;
+
+   const uint32_t count = MIN2(desc_info->dyn_bufs.count, 32 - desc_info->dyn_bufs_start);
+   return count ? BITFIELD_RANGE(desc_info->dyn_bufs_start, count) : 0;
+}
+#endif
+
 static bool
 nir_reads_instance_or_draw_id(const nir_shader *nir)
 {
@@ -2721,6 +2787,8 @@ panvk_compile_shader(struct panvk_device *dev,
          if ((info->next_stage_mask & (VK_SHADER_STAGE_GEOMETRY_BIT |
                                        VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)) ||
              v == PANVK_VS_VARIANT_POLY_REC) {
+            variant->gs.tess_pull = phys_dev->tess_pull && !vs_app_writes_mem &&
+                                    (info->next_stage_mask & VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT);
             v9_lower_vs_for_gs(nir, variant);
             struct pan_compile_inputs gs_inputs = inputs;
             gs_inputs.no_idvs = true;
@@ -2753,6 +2821,10 @@ panvk_compile_shader(struct panvk_device *dev,
             pan_varying_collect_formats(&varying_layout, nir, PAN_ARCH);
             pan_build_varying_layout_compact(&varying_layout, nir, PAN_ARCH);
             hw_inputs.varying_layout = &varying_layout;
+#if PAN_ARCH >= 10
+            hw_inputs.fau.pushable_ubos =
+               pushable_dyn_ubos(MESA_SHADER_VERTEX, &shader->desc_info);
+#endif
          }
 
          variant->own_bin = true;
@@ -2852,7 +2924,12 @@ panvk_compile_shader(struct panvk_device *dev,
 
       variant->own_bin = true;
 
-      result = panvk_compile_nir(dev, nir, info->flags, &inputs, state,
+      struct pan_compile_inputs fs_inputs = inputs;
+#if PAN_ARCH >= 10
+      fs_inputs.fau.pushable_ubos =
+         pushable_dyn_ubos(MESA_SHADER_FRAGMENT, &shader->desc_info);
+#endif
+      result = panvk_compile_nir(dev, nir, info->flags, &fs_inputs, state,
                                  noperspective_varyings,
                                  &shader->desc_info, variant);
       if (result != VK_SUCCESS) {
@@ -3425,6 +3502,7 @@ shader_desc_info_deserialize(struct panvk_device *dev,
    blob_copy_bytes(blob, shader->desc_info.dyn_bufs.map,
                    sizeof(*shader->desc_info.dyn_bufs.map) *
                       shader->desc_info.dyn_bufs.count);
+   shader->desc_info.dyn_bufs_start = blob_read_uint32(blob);
    shader->desc_info.fs_varying_attr_desc_count = blob_read_uint32(blob);
 
    const uint32_t embedded_count = blob_read_uint32(blob);
@@ -3613,6 +3691,7 @@ shader_desc_info_serialize(struct blob *blob,
    blob_write_bytes(blob, shader->desc_info.dyn_bufs.map,
                     sizeof(*shader->desc_info.dyn_bufs.map) *
                        shader->desc_info.dyn_bufs.count);
+   blob_write_uint32(blob, shader->desc_info.dyn_bufs_start);
    blob_write_uint32(blob, shader->desc_info.fs_varying_attr_desc_count);
 
    /* Nonzero exactly when the shader uses heaps. The GPU never writes the

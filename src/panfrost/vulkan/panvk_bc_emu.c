@@ -81,7 +81,8 @@ static const uint32_t bc_emu_unorm8_3d_spv[] = {
 #define PANVK_BC_EMU_META_KEY (VK_META_OBJECT_KEY_DRIVER_OFFSET + 0x4243u)
 
 DEBUG_GET_ONCE_BOOL_OPTION(no_bc_emu, "PANVK_NO_BC_EMU", false)
-DEBUG_GET_ONCE_BOOL_OPTION(bc7_compact, "PANVK_BC7_COMPACT", false)
+DEBUG_GET_ONCE_BOOL_OPTION(bc7_compact, "PANVK_BC7_COMPACT", true)
+DEBUG_GET_ONCE_BOOL_OPTION(bc23_compact, "PANVK_BC23_COMPACT", true)
 
 /* TEXTURE_FEATURES_0 bits, the compressed format ids of the v6/v7 genxml: EAC R11 UNORM 2,
  * EAC RG11 UNORM 4, BC1..BC3 7..9, BC4_UNORM..BC7 10..16, ASTC 2D LDR 22. */
@@ -133,13 +134,17 @@ panvk_bc_emu_carrier(const struct panvk_physical_device *pdev, VkFormat format)
       return all ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK : VK_FORMAT_UNDEFINED;
    case VK_FORMAT_BC2_UNORM_BLOCK:
    case VK_FORMAT_BC3_UNORM_BLOCK:
-      return all ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_UNDEFINED;
+      return all ? (debug_get_option_bc23_compact() ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK
+                                                    : VK_FORMAT_R8G8B8A8_UNORM)
+                 : VK_FORMAT_UNDEFINED;
    case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
    case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
       return all ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_UNDEFINED;
    case VK_FORMAT_BC2_SRGB_BLOCK:
    case VK_FORMAT_BC3_SRGB_BLOCK:
-      return all ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_UNDEFINED;
+      return all ? (debug_get_option_bc23_compact() ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK
+                                                    : VK_FORMAT_R8G8B8A8_SRGB)
+                 : VK_FORMAT_UNDEFINED;
    case VK_FORMAT_BC4_UNORM_BLOCK:
       return all ? VK_FORMAT_EAC_R11_UNORM_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
    case VK_FORMAT_BC4_SNORM_BLOCK:

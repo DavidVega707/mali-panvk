@@ -113,8 +113,14 @@ panvk_AllocateMemory(VkDevice _device,
        * behavior.
        */
       if (!can_be_exported &&
-          (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
+          (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
          bo_flags |= PAN_KMOD_BO_FLAG_WB_MMAP;
+
+         /* The cached+coherent memory type promises both: coherent or fail. */
+         if ((type->propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
+             device->kmod.dev->props.cached_coherent_bos)
+            bo_flags |= PAN_KMOD_BO_FLAG_IO_COHERENT;
+      }
 
       if (device->vk.enabled_features.memoryMapPlaced && !can_be_exported &&
           (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&

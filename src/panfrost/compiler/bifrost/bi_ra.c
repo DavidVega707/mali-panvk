@@ -631,10 +631,32 @@ bi_make_affinity(uint64_t clobber, unsigned count, bool split_file,
    return ~clobbered;
 }
 
+/* Keeps live_nodes, the set of nodes with a live register, in step with live
+ * after bi_liveness_ins_update_ra().
+ */
+static void
+bi_live_nodes_update(BITSET_WORD *live_nodes, const uint8_t *live, bi_instr *ins)
+{
+   bi_foreach_dest(ins, d) {
+      if (!live[ins->dest[d].value])
+         BITSET_CLEAR(live_nodes, ins->dest[d].value);
+   }
+
+   bi_foreach_ssa_src(ins, src) {
+      if (live[ins->src[src].value])
+         BITSET_SET(live_nodes, ins->src[src].value);
+   }
+}
+
+/* live_nodes holds the nodes whose entry in live is not zero. Few nodes are
+ * live at a time, and visiting every node for every instruction made register
+ * allocation quadratic in the size of the shader.
+ */
 static void
 bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
-                     uint64_t preload_live, unsigned node_count, bool is_blend,
-                     bool contains_blend, bool split_file, unsigned arch)
+                     BITSET_WORD *live_nodes, uint64_t preload_live,
+                     unsigned node_count, bool is_blend, bool contains_blend,
+                     bool split_file, unsigned arch)
 {
    bool aligned_sr = arch >= 9;
    bi_foreach_instr_in_block_rev(block, ins) {
@@ -669,31 +691,11 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
             mov_coalesce ? (uint8_t)~BITFIELD_BIT(ins->src[0].offset) : 0xff;
 
          /* Nodes only interfere if they occupy /different values/ at the same
-          * time (Boissinot). Scan 8 bytes at a time to skip zero stretches.
+          * time (Boissinot).
           */
-         unsigned i = 0;
-         for (; i + 8 <= node_count; i += 8) {
-            uint64_t w;
-            memcpy(&w, live + i, 8);
-            if (!w)
-               continue;
-            for (unsigned k = 0; k < 8; ++k) {
-               uint8_t r = (uint8_t)(w >> (k * 8));
-               if (!r)
-                  continue;
-               unsigned idx = i + k;
-               if (mov_coalesce && idx == mov_src) {
-                  r &= mov_clr;
-                  if (!r)
-                     continue;
-               }
-               lcra_add_node_interference(l, node, dmask, idx, r);
-            }
-         }
-         for (; i < node_count; ++i) {
+         unsigned i;
+         BITSET_FOREACH_SET(i, live_nodes, node_count) {
             uint8_t r = live[i];
-            if (!r)
-               continue;
             if (mov_coalesce && i == mov_src) {
                r &= mov_clr;
                if (!r)
@@ -743,26 +745,15 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
             BITFIELD64_MASK(16) |
             BITFIELD64_BIT(bi_preload_reg(BI_PRELOAD_BLEND_LINK, arch));
 
-         unsigned i = 0;
-         for (; i + 8 <= node_count; i += 8) {
-            uint64_t w;
-            memcpy(&w, live + i, 8);
-            if (!w)
-               continue;
-            for (unsigned k = 0; k < 8; ++k) {
-               if ((w >> (k * 8)) & 0xff)
-                  l->affinity[i + k] &= ~clobber;
-            }
-         }
-         for (; i < node_count; ++i) {
-            if (live[i])
-               l->affinity[i] &= ~clobber;
-         }
+         unsigned i;
+         BITSET_FOREACH_SET(i, live_nodes, node_count)
+            l->affinity[i] &= ~clobber;
       }
 
       /* Update live_in */
       preload_live = bi_postra_liveness_ins(preload_live, ins);
       bi_liveness_ins_update_ra(live, ins);
+      bi_live_nodes_update(live_nodes, live, ins);
    }
 
    block->reg_live_in = preload_live;
@@ -776,14 +767,23 @@ bi_compute_interference(bi_context *ctx, struct lcra_state *l, bool full_regs,
    bi_postra_liveness(ctx);
 
    uint8_t *live = ctx->ssa_alloc ? malloc(ctx->ssa_alloc) : NULL;
+   BITSET_WORD *live_nodes =
+      ctx->ssa_alloc ? BITSET_CALLOC(ctx->ssa_alloc) : NULL;
    bi_foreach_block_rev(ctx, blk) {
-      if (ctx->ssa_alloc)
+      if (ctx->ssa_alloc) {
          memcpy(live, blk->live_out, ctx->ssa_alloc);
+         memset(live_nodes, 0, BITSET_BYTES(ctx->ssa_alloc));
+         for (unsigned i = 0; i < ctx->ssa_alloc; ++i) {
+            if (live[i])
+               BITSET_SET(live_nodes, i);
+         }
+      }
 
-      bi_mark_interference(blk, l, live, blk->reg_live_out, ctx->ssa_alloc,
-                           ctx->inputs->is_blend, contains_blend, !full_regs,
-                           ctx->arch);
+      bi_mark_interference(blk, l, live, live_nodes, blk->reg_live_out,
+                           ctx->ssa_alloc, ctx->inputs->is_blend,
+                           contains_blend, !full_regs, ctx->arch);
    }
+   free(live_nodes);
    free(live);
 }
 
@@ -946,15 +946,6 @@ bi_lcra_find_copies(bi_context *ctx, struct lcra_state *l)
    }
 }
 
-static void
-bi_lcra_forget_copies(struct lcra_state *l)
-{
-   free(l->copies);
-   free(l->copy_start);
-   l->copies = NULL;
-   l->copy_start = NULL;
-}
-
 /* Bound reorder retries deterministically by shader size/blocks to stay well
  * under BOTW/Eden's 40s compile watchdog. */
 static unsigned
@@ -1001,6 +992,63 @@ bi_solve_lcra_reorder(struct lcra_state *l, unsigned max_reorders)
    return success;
 }
 
+/* Give the most constrained nodes first choice of register. Within each
+ * affinity class, break ties by interference row size, then program order.
+ * Dense rows are treated as equally busy without rescanning the matrix.
+ */
+struct lcra_priority {
+   unsigned node;
+   unsigned choices;
+   unsigned degree;
+};
+
+static int
+lcra_compare_priority(const void *a, const void *b)
+{
+   const struct lcra_priority *x = a, *y = b;
+   if (x->choices != y->choices)
+      return x->choices < y->choices ? -1 : 1;
+   if (x->degree != y->degree)
+      return x->degree > y->degree ? -1 : 1;
+   return (x->node > y->node) - (x->node < y->node);
+}
+
+static bool
+lcra_solve_constrained_first(struct lcra_state *l)
+{
+   const unsigned n = l->node_count;
+   struct lcra_priority *priority = malloc(n * sizeof(*priority));
+   if (!priority)
+      return false;
+
+   for (unsigned i = 0; i < n; ++i) {
+      priority[i] = (struct lcra_priority){
+         .node = i,
+         .choices = util_bitcount64(l->affinity[i]),
+         .degree = l->linear[i].size,
+      };
+   }
+
+   qsort(priority, n, sizeof(*priority), lcra_compare_priority);
+   l->order = malloc(n * sizeof(*l->order));
+   if (!l->order) {
+      free(priority);
+      return false;
+   }
+
+   for (unsigned i = 0; i < n; ++i)
+      l->order[i] = priority[i].node;
+   free(priority);
+
+   /* Keep the original spill decision if this ordering also fails. */
+   unsigned spill_node = l->spill_node;
+   bool success = lcra_solve_from_forced(l);
+   l->spill_node = spill_node;
+   free(l->order);
+   l->order = NULL;
+   return success;
+}
+
 static struct lcra_state *
 bi_allocate_registers_retry(bi_context *ctx, bool *success, bool full_regs,
                             bool try_copies, bool try_reorder)
@@ -1008,6 +1056,13 @@ bi_allocate_registers_retry(bi_context *ctx, bool *success, bool full_regs,
    struct lcra_state *l = bi_allocate_registers(ctx, success, full_regs);
    const unsigned max_reorders =
       try_reorder ? bi_max_lcra_reorders(ctx, l) : 0;
+
+   /* Try a different order near the half-file limit or before falling
+    * back to spilling. Keep this out of subsequent spill iterations.
+    */
+   const bool try_priority = ctx->arch >= 10 && try_copies &&
+                             (full_regs || try_reorder) &&
+                             l->node_count <= 6144 && ctx->num_blocks <= 192;
    const bool allow_copies =
       try_copies && l->node_count > 0 &&
       l->node_count <= 2048 && ctx->num_blocks <= 128;
@@ -1023,11 +1078,19 @@ bi_allocate_registers_retry(bi_context *ctx, bool *success, bool full_regs,
     * cost half occupancy or trigger unnecessary spills, and l->spill_node
     * reflects the unbiased solve for the spiller. */
    if (!*success && l->copies) {
-      bi_lcra_forget_copies(l);
+      struct lcra_copy *copies = l->copies;
+      l->copies = NULL;
       *success = lcra_solve_from_forced(l);
       if (!*success && max_reorders)
          *success = bi_solve_lcra_reorder(l, max_reorders);
+      l->copies = copies;
    }
+
+   /* Keep copy preferences in the new order. This lets the existing
+    * post-RA pass remove moves into contiguous texture coordinates.
+    */
+   if (!*success && try_priority)
+      *success = lcra_solve_constrained_first(l);
 
    return l;
 }

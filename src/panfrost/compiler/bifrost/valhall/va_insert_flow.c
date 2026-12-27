@@ -165,8 +165,8 @@ bi_depend_on_writers(struct bi_scoreboard_state *st, uint64_t regmask)
 /* Sets the dependencies for a given clause, updating the model */
 
 static void
-bi_set_dependencies(bi_block *block, bi_instr *I,
-                    struct bi_scoreboard_state *st)
+bi_set_dependencies(const bi_context *ctx, bi_instr *I,
+                    struct bi_scoreboard_state *st, bool *tls_reads_only)
 {
    /* Depend on writers to handle read-after-write and write-after-write
     * dependencies. Write-after-read dependencies are handled in the hardware
@@ -182,10 +182,25 @@ bi_set_dependencies(bi_block *block, bi_instr *I,
          I->flow |= bi_pop_slot(st, slot);
    }
 
-   /* For now, serialize all memory access */
+   /* TLS is private to the invocation. Two reads cannot conflict, even
+    * at the same address. The first read drains all previous memory slots,
+    * so subsequent reads in this block can overlap. bi_push_instr still
+    * records every outstanding slot for the next store, atomic or barrier.
+    * Register hazards were handled independently above.
+    */
    if (bi_is_memory_access(I)) {
-      u_foreach_bit(slot, st->memory)
-         I->flow |= bi_pop_slot(st, slot);
+      bool tls_read = ctx->arch >= 10 &&
+                      bi_get_opcode_props(I)->message == BIFROST_MESSAGE_LOAD &&
+                      I->seg == BI_SEG_TL;
+
+      if (!tls_read || !*tls_reads_only) {
+         u_foreach_bit(slot, st->memory)
+            I->flow |= bi_pop_slot(st, slot);
+      }
+
+      *tls_reads_only = tls_read;
+   } else if (bi_is_scheduling_barrier(I)) {
+      *tls_reads_only = false;
    }
 
    /* We need to wait for all general slots before a barrier. The reason is
@@ -231,10 +246,22 @@ scoreboard_block_update(bi_context *ctx, bi_block *blk)
 
    struct bi_scoreboard_state state = blk->scoreboard_in;
 
-   /* Assign locally */
+   /* Incoming memory slots have unknown access types, even on backedges. */
+   bool tls_reads_only = false;
 
    bi_foreach_instr_in_block(blk, I) {
-      bi_set_dependencies(blk, I, &state);
+      /* Drain grouped reads before leaving the block. Here the wait can
+       * merge with the preceding instruction. At the beginning of a
+       * successor it might need a standalone NOP instead.
+       */
+      if (tls_reads_only && I->op != BI_OPCODE_NOP &&
+          I->link.next == &blk->instructions &&
+          bi_num_successors(blk) && util_bitcount(state.memory) > 1) {
+         u_foreach_bit(slot, state.memory)
+            I->flow |= bi_pop_slot(&state, slot);
+      }
+
+      bi_set_dependencies(ctx, I, &state, &tls_reads_only);
       bi_push_instr(&state, I);
    }
 

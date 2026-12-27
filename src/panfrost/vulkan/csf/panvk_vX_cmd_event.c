@@ -67,9 +67,10 @@ collect_event_cache_flush(const struct panvk_cs_deps *deps)
    struct panvk_cache_flush_info flush = {0};
 
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
-      flush.l2 |= deps->src[i].cache_flush.l2;
-      flush.lsc |= deps->src[i].cache_flush.lsc;
-      flush.others |= deps->src[i].cache_flush.others;
+      flush.l2 |= deps->src[i].cache_flush.l2 | deps->dst[i].cache_flush.l2;
+      flush.lsc |= deps->src[i].cache_flush.lsc | deps->dst[i].cache_flush.lsc;
+      flush.others |=
+         deps->src[i].cache_flush.others | deps->dst[i].cache_flush.others;
    }
 
    return flush;
@@ -103,16 +104,17 @@ panvk_per_arch(CmdSetEvent2)(VkCommandBuffer commandBuffer, VkEvent _event,
    /* vkCmdSetEvents() is not allowed to be called mid-render-pass */
    assert(!deps.needs_fb_barrier);
 
-   STACK_ARRAY(uint64_t, crc_addrs, pDependencyInfo->imageMemoryBarrierCount);
+   STACK_ARRAY(struct panvk_crc_inval_range, crc_ranges,
+               pDependencyInfo->imageMemoryBarrierCount);
 
-   if (!crc_addrs) {
+   if (!crc_ranges) {
       vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return;
    }
 
    if (!panvk_event_transitions_execute_at_wait(pDependencyInfo)) {
       panvk_per_arch(collect_crc_invalidation_deps)(pDependencyInfo, &deps,
-                                                    crc_addrs);
+                                                    crc_ranges);
 
       if (deps.crc.count) {
          uint32_t src_mask = vk_stages_to_subqueue_mask(
@@ -168,7 +170,7 @@ panvk_per_arch(CmdSetEvent2)(VkCommandBuffer commandBuffer, VkEvent _event,
          }
       }
    }
-   STACK_ARRAY_FINISH(crc_addrs);
+   STACK_ARRAY_FINISH(crc_ranges);
 }
 
 static void
@@ -182,15 +184,16 @@ cmd_wait_event(struct panvk_cmd_buffer *cmdbuf, struct panvk_event *event,
 
    panvk_per_arch(add_cs_deps)(cmdbuf, info, &deps, false);
 
-   STACK_ARRAY(uint64_t, crc_addrs, info->imageMemoryBarrierCount);
+   STACK_ARRAY(struct panvk_crc_inval_range, crc_ranges,
+               info->imageMemoryBarrierCount);
 
-   if (!crc_addrs) {
+   if (!crc_ranges) {
       vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return;
    }
 
    if (panvk_event_transitions_execute_at_wait(info)) {
-      panvk_per_arch(collect_crc_invalidation_deps)(info, &deps, crc_addrs);
+      panvk_per_arch(collect_crc_invalidation_deps)(info, &deps, crc_ranges);
    }
 
    struct panvk_cs_crc_deps crc = deps.crc;
@@ -198,6 +201,19 @@ cmd_wait_event(struct panvk_cmd_buffer *cmdbuf, struct panvk_event *event,
 
    uint32_t dst_mask = vk_stages_to_subqueue_mask(
       vk_collect_dependency_info_dst_stages(info), SYNC_SCOPE_SECOND);
+
+   /* add_cs_deps() finds no subqueue behind the host stage and lets nobody
+    * wait, so the GPU would run on before vkSetEvent(). The host sets the
+    * event for every subqueue, so each one can look at its own. */
+   if (vk_collect_dependency_info_src_stages(info) &
+       VK_PIPELINE_STAGE_2_HOST_BIT) {
+      /* Vertex shaders can run as compute work. */
+      if (dst_mask & BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER))
+         dst_mask |= BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
+
+      u_foreach_bit(i, dst_mask)
+         deps.dst[i].wait_subqueue_mask |= BITFIELD_BIT(i);
+   }
 
    bool has_wait_ops = crc.count || !panvk_cache_flush_is_nop(&cache_flush);
 
@@ -243,7 +259,7 @@ cmd_wait_event(struct panvk_cmd_buffer *cmdbuf, struct panvk_event *event,
       }
 
       for (uint32_t i = 0; i < crc.count; i++)
-         panvk_per_arch(cmd_invalidate_crc)(b, crc.addrs[i]);
+         panvk_per_arch(cmd_invalidate_crc_range)(b, crc.ranges[i]);
 
       uint32_t other_dst = dst_mask & ~BITFIELD_BIT(exec);
 
@@ -259,7 +275,7 @@ cmd_wait_event(struct panvk_cmd_buffer *cmdbuf, struct panvk_event *event,
       }
    }
 
-   STACK_ARRAY_FINISH(crc_addrs);
+   STACK_ARRAY_FINISH(crc_ranges);
 }
 
 VKAPI_ATTR void VKAPI_CALL

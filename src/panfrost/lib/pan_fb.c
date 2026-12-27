@@ -517,7 +517,11 @@ emit_zs_crc_desc(const struct pan_fb_desc_info *info,
          const struct pan_image_slice_layout *slice =
             &plane->layout.slices[rt->first_level];
 
-         cfg.crc.base = plane->base + slice->crc.offset_B;
+         cfg.crc.base =
+            plane->base +
+            (uint64_t)(rt->first_layer_or_z_slice + info->layer) *
+               plane->layout.array_stride_B +
+            slice->crc.offset_B;
          cfg.crc.row_stride = slice->crc.stride_B;
 #if PAN_ARCH >= 7
          cfg.crc.render_target = crc.index;

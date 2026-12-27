@@ -389,9 +389,9 @@ bi_pressure_schedule(bi_context *ctx)
    /* Cap extra scheduling attempts deterministically so giant BOTW/Eden
     * shaders never blow the 40s compile watchdog. */
    unsigned max_rules = ARRAY_SIZE(rules);
-   if (count > 2048 || ctx->num_blocks > 64)
+   if (count > 6144 || ctx->num_blocks > 192)
       max_rules = 1;
-   else if (count > 1024 || ctx->num_blocks > 32)
+   else if (count > 3072 || ctx->num_blocks > 96)
       max_rules = 2;
 
    if (max_rules == 1) {

@@ -255,7 +255,7 @@ panvk_device_adjust_bo_flags(const struct panvk_device *device,
       !PANVK_DEBUG(DUMP) && !PANVK_DEBUG(NO_WB_MMAP);
 
    if (!allow_wb_mmap)
-      bo_flags &= ~PAN_KMOD_BO_FLAG_WB_MMAP;
+      bo_flags &= ~(PAN_KMOD_BO_FLAG_WB_MMAP | PAN_KMOD_BO_FLAG_IO_COHERENT);
 
    if (PANVK_DEBUG(DUMP) || PANVK_DEBUG(TRACE))
       bo_flags &= ~PAN_KMOD_BO_FLAG_NO_MMAP;

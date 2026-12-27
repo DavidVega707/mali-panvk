@@ -415,8 +415,61 @@ get_pan_image_props(const struct vk_image *image, enum pipe_format pfmt,
 }
 
 static bool
+panvk_mutable_formats_allow_crc(unsigned arch,
+                                const struct panvk_image *image,
+                                const VkImageCreateInfo *pCreateInfo,
+                                enum pipe_format base_pfmt)
+{
+   if (!(pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))
+      return true;
+
+   const VkImageFormatListCreateInfo *fmt_list =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+   if (!fmt_list || fmt_list->viewFormatCount == 0)
+      return false;
+
+   const unsigned base_bpp =
+      MAX2(image->vk.samples, 1) * util_format_get_blocksize(base_pfmt);
+   const bool is_afbc = drm_is_afbc(image->vk.drm_format_mod);
+   const enum pan_afbc_mode base_afbc =
+      is_afbc ? pan_afbc_format(arch, base_pfmt, 0) : PAN_AFBC_MODE_INVALID;
+
+   for (uint32_t i = 0; i < fmt_list->viewFormatCount; i++) {
+      VkFormat vf = fmt_list->pViewFormats[i];
+      if (vk_format_get_plane_count(vf) != 1 ||
+          vk_format_is_depth_or_stencil(vf) ||
+          vk_format_is_compressed(vf))
+         return false;
+
+      enum pipe_format vpfmt = vk_format_to_pipe_format(vf);
+      if (vpfmt == PIPE_FORMAT_NONE)
+         return false;
+
+      /* Mali-G720 Transaction Elimination hashes pre-swizzle/canonical tile
+       * bytes; disallow cross-swizzle (RGBA<->BGRA) and cross-type (UNORM<->UINT)
+       * mutable lists so CRC never falsely skips a reinterpreted clear/draw. */
+      if (util_format_linear(vpfmt) != util_format_linear(base_pfmt))
+         return false;
+
+      if (MAX2(image->vk.samples, 1) * util_format_get_blocksize(vpfmt) !=
+          base_bpp)
+         return false;
+
+      if (is_afbc) {
+         if (pan_afbc_format(arch, vpfmt, 0) != base_afbc)
+            return false;
+         if ((image->vk.drm_format_mod & AFBC_FORMAT_MOD_YTR) &&
+             !pan_afbc_can_ytr(util_format_linear(vpfmt)))
+            return false;
+      }
+   }
+
+   return true;
+}
+
+static bool
 panvk_should_checksum(struct panvk_image *image,
-                      const VkImageCreateInfo *pCreateInfo)
+                      const VkImageCreateInfo *pCreateInfo, unsigned arch)
 {
    if (PANVK_DEBUG(NO_CRC))
       return false;
@@ -438,10 +491,8 @@ panvk_should_checksum(struct panvk_image *image,
       return false;
 
    if (pCreateInfo->imageType != VK_IMAGE_TYPE_2D ||
-       pCreateInfo->arrayLayers != 1 ||
        !(pCreateInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
-       pCreateInfo->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
-                             VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) ||
+       (pCreateInfo->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
        pCreateInfo->usage &
           (VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
@@ -456,7 +507,10 @@ panvk_should_checksum(struct panvk_image *image,
       select_plane_pfmt(image, image->vk.drm_format_mod, 0);
    unsigned bytes_per_pixel =
       MAX2(image->vk.samples, 1) * util_format_get_blocksize(pfmt);
-   return bytes_per_pixel <= 4;
+   if (bytes_per_pixel > 4)
+      return false;
+
+   return panvk_mutable_formats_allow_crc(arch, image, pCreateInfo, pfmt);
 }
 
 static VkResult
@@ -486,7 +540,7 @@ panvk_image_init_layouts(struct panvk_image *image,
    const struct pan_mod_handler *mod_handler =
       pan_mod_get_handler(arch, image->vk.drm_format_mod);
    const bool should_checksum =
-      arch >= 10 && panvk_should_checksum(image, pCreateInfo);
+      arch >= 10 && panvk_should_checksum(image, pCreateInfo, arch);
    image->crc_safe_external = should_checksum && wsi_info != NULL;
    if (!mod_handler)
       return panvk_errorf(image->vk.base.device, VK_ERROR_INITIALIZATION_FAILED,
@@ -703,7 +757,6 @@ panvk_image_plane_bind_mem(struct panvk_device *dev,
    if (plane->image.props.crc) {
       const struct pan_image_slice_layout *slice =
          &plane->plane.layout.slices[0];
-      uint64_t state_offset = offset + slice->crc.header_offset_B;
 
       bool temporary_map = mem->addr.host == NULL;
       uint8_t *cpu_map = temporary_map
@@ -716,9 +769,15 @@ panvk_image_plane_bind_mem(struct panvk_device *dev,
       }
 
       size_t crc_size = PAN_CRC_HEADER_SIZE_B + slice->crc.size_B;
-      memset(cpu_map + state_offset, 0, crc_size);
-      pan_kmod_queue_bo_map_sync(mem->bo, state_offset, cpu_map + state_offset,
-                                 crc_size, PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+      for (uint32_t layer = 0; layer < plane->image.props.array_size; layer++) {
+         uint64_t state_offset =
+            offset + (uint64_t)layer * plane->plane.layout.array_stride_B +
+            slice->crc.header_offset_B;
+         memset(cpu_map + state_offset, 0, crc_size);
+         pan_kmod_queue_bo_map_sync(mem->bo, state_offset,
+                                    cpu_map + state_offset, crc_size,
+                                    PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+      }
 
       if (temporary_map) {
          int ret = os_munmap(cpu_map, pan_kmod_bo_size(mem->bo));

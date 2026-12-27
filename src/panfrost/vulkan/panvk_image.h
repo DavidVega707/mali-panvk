@@ -202,14 +202,17 @@ panvk_sparse_block_is_valid(struct panvk_sparse_block_desc desc) { return desc.s
 VkSparseImageFormatProperties panvk_get_sparse_image_fmt_props(VkImageType type, VkFormat format);
 
 static inline uint64_t
-panvk_image_plane_crc_header_addr(const struct panvk_image *image)
+panvk_image_plane_crc_header_addr(const struct panvk_image *image,
+                                  uint32_t layer)
 {
    const struct panvk_image_plane *img_plane = &image->planes[0];
 
    if (!img_plane->image.props.crc || !img_plane->plane.base)
       return 0;
 
+   assert(layer < img_plane->image.props.array_size);
    return img_plane->plane.base +
+          (uint64_t)layer * img_plane->plane.layout.array_stride_B +
           img_plane->plane.layout.slices[0].crc.header_offset_B;
 }
 

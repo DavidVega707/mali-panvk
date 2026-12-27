@@ -167,7 +167,8 @@ struct panvk_graphics_sysvals {
       aligned_u64 pos;
       aligned_u64 general;
       uint32_t instance_stride;
-      uint32_t pad;
+      uint32_t pull_size;
+      aligned_u64 pull_ib;
    } gs_io;
 #endif
 
@@ -386,6 +387,8 @@ struct panvk_shader_fau_info {
    BITSET_DECLARE(used_push_consts, MAX_PUSH_CONST_FAUS);
    uint32_t sysval_count;
    uint32_t total_count;
+   /* Some FAU words are pushed UBO words, which draws copy in (copy_pushed_ubos). */
+   bool pushed_ubos;
 };
 
 struct panvk_shader_desc_info {
@@ -409,6 +412,8 @@ struct panvk_shader_desc_info {
       uint32_t map[MAX_DYNAMIC_BUFFERS];
       uint32_t count;
    } dyn_bufs;
+   /* Index of the first dynamic buffer in resource table 0. */
+   uint32_t dyn_bufs_start;
    uint32_t fs_varying_attr_desc_count;
 
    /* VK_EXT_descriptor_heap: the shader reads the bound heaps through the
@@ -497,6 +502,7 @@ struct panvk_shader_variant {
        * (vs_for_gs). On a geometry shader: its output vertices, which the rasterization
        * variant reads. PANVK_GS_SLOT_UNUSED for a location that is not there. */
       bool vs_for_gs;
+      bool tess_pull;
       uint32_t rec_offsets[64];
       uint32_t rec_stride;
 #endif

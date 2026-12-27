@@ -135,7 +135,8 @@ panvk_fb_store_set_crc_header_addr(struct pan_fb_store_target *store,
    const struct panvk_image *image =
       container_of(iview->vk.image, struct panvk_image, vk);
 
-   store->crc_header_addr = panvk_image_plane_crc_header_addr(image);
+   store->crc_header_addr = panvk_image_plane_crc_header_addr(
+      image, iview->pview.first_layer_or_z_slice);
 }
 
 static void

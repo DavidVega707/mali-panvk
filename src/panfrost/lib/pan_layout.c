@@ -128,8 +128,8 @@ pan_image_layout_init(
                                           &layout_constraints, slayout))
          return false;
 
-      layout_constraints.offset_B +=
-         slayout->used_B ? slayout->used_B : slayout->size_B;
+      layout_constraints.offset_B =
+         slayout->offset_B + (slayout->used_B ? slayout->used_B : slayout->size_B);
 
       /* Add a CRC buffer at level 0 if necessary */
       if (l == 0 && props->crc) {
@@ -151,9 +151,22 @@ pan_image_layout_init(
       mip_extent_px.depth = u_minify(mip_extent_px.depth, 1);
    }
 
+   uint64_t array_stride_align = 64;
+   if (!use_explicit_layout) {
+      if (drm_is_afbc(props->modifier)) {
+         array_stride_align =
+            MAX2(array_stride_align, pan_afbc_header_align(arch, props->modifier));
+      } else if (drm_is_afrc(props->modifier)) {
+         array_stride_align =
+            MAX2(array_stride_align,
+                 pan_afrc_buffer_alignment_from_modifier(props->modifier));
+      }
+   }
+
    /* Arrays and cubemaps have the entire miptree duplicated */
    layout->array_stride_B =
-      ALIGN_POT(layout_constraints.offset_B - layout->slices[0].offset_B, 64);
+      ALIGN_POT(layout_constraints.offset_B - layout->slices[0].offset_B,
+                array_stride_align);
 
    if (use_explicit_layout) {
       if (props->array_size > 1) {

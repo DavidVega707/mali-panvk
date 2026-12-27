@@ -53,6 +53,7 @@ struct panvk_physical_device {
    } kmod;
 
    bool vega_rt_fix, vega_trace;
+   bool tess_scratch, tess_pull, tess_trace;
    const struct pan_model *model;
 
    union {

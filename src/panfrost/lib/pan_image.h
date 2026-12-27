@@ -190,8 +190,10 @@ pan_image_view_has_crc(const struct pan_image_view *iview)
    if (!p.image)
       return false;
 
-   /* Only mip level 0 gets a CRC buffer allocated. */
-   return p.image->props.crc && iview->first_level == 0;
+   /* Only mip level 0 gets a CRC buffer allocated, and single-layer views
+    * map unambiguously to one per-layer CRC header/table. */
+   return p.image->props.crc && iview->first_level == 0 &&
+          iview->first_layer_or_z_slice == iview->last_layer_or_z_slice;
 }
 
 static inline struct pan_image_plane_ref

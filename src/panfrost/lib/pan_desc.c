@@ -503,8 +503,8 @@ GENX(pan_emit_interleaved_64k_zs_attachment)(const struct pan_attachment_info *a
 #endif
 
 static void
-pan_emit_crc(const struct pan_fb_info *fb, struct pan_crc *crc,
-             struct MALI_CRC *cfg)
+pan_emit_crc(const struct pan_fb_info *fb, unsigned layer_idx,
+             struct pan_crc *crc, struct MALI_CRC *cfg)
 {
    if (!pan_crc_is_enabled(crc))
       return;
@@ -516,7 +516,11 @@ pan_emit_crc(const struct pan_fb_info *fb, struct pan_crc *crc,
    const struct pan_image_slice_layout *slice =
       &plane->layout.slices[rt->first_level];
 
-   cfg->base = plane->base + slice->crc.offset_B;
+   cfg->base =
+      plane->base +
+      (uint64_t)(rt->first_layer_or_z_slice + layer_idx) *
+         plane->layout.array_stride_B +
+      slice->crc.offset_B;
    cfg->row_stride = slice->crc.stride_B;
 
 #if PAN_ARCH >= 7
@@ -533,7 +537,7 @@ pan_emit_zs_crc_ext(const struct pan_fb_info *fb, unsigned layer_idx,
    struct mali_zs_crc_extension_packed desc;
 
    pan_pack(&desc, ZS_CRC_EXTENSION, cfg) {
-      pan_emit_crc(fb, crc, &cfg.crc);
+      pan_emit_crc(fb, layer_idx, crc, &cfg.crc);
 #if PAN_ARCH == 5
       cfg.zs.clean_pixel_write_enable =
          pan_clean_tile_write_zs_enabled(clean_tile);

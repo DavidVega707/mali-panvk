@@ -1565,6 +1565,9 @@ panvk_kbase_csf_done(void *data, bool ok)
  * and a wait that only saw the signal submitted could let this submission's subqueues run
  * alongside the producer's remaining ones.
  */
+DEBUG_GET_ONCE_BOOL_OPTION(no_prior_waits, "PANVK_NO_PRIOR_WAITS", false)
+DEBUG_GET_ONCE_BOOL_OPTION(fast_submit, "PANVK_FAST_SUBMIT", false)
+
 static VkResult
 panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *vk_submit)
 {
@@ -1692,7 +1695,8 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
    /* Start vertex/tiler work after earlier submissions' compute work on kbase
     * to avoid DATA_INVALID_FAULT when submissions overlap. */
    uint32_t prior_waits[PAN_KMOD_KBASE_CSF_MAX_QUEUES] = {0};
-   prior_waits[PANVK_SUBQUEUE_VERTEX_TILER] = BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
+   if (!debug_get_option_no_prior_waits() && !debug_get_option_fast_submit())
+      prior_waits[PANVK_SUBQUEUE_VERTEX_TILER] = BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
 
    const uint32_t submit_mask =
       active_mask ? active_mask : BITFIELD_MASK(PANVK_SUBQUEUE_COUNT);

@@ -55,6 +55,21 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
    if (result != VK_SUCCESS)
       return result;
 
+   /* Keep swapchain images on the memory types they used before adding the
+    * cached+coherent type. */
+   if (physical_device->kmod.dev->props.cached_coherent_bos) {
+      VkPhysicalDeviceMemoryProperties *props =
+         &physical_device->wsi_device.memory_props;
+      const VkMemoryPropertyFlags both = VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+      for (uint32_t i = 0; i < props->memoryTypeCount; i++) {
+         if ((props->memoryTypes[i].propertyFlags & both) == both)
+            props->memoryTypes[i].propertyFlags =
+               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+      }
+   }
+
    physical_device->wsi_device.supports_modifiers = true;
    physical_device->wsi_device.can_present_on_device =
       panvk_can_present_on_device;

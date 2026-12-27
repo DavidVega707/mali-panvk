@@ -174,7 +174,13 @@ union kbase_ioctl_mem_import {
  * The same incoherence is what the CACHE_FLUSH jobs in the draw path were working around.
  * (CACHED_CPU, bit 12, the vendor's other difference, made every draw vanish: nothing here
  * syncs CPU caches.) */
-#define BASE_MEM_COHERENT_LOCAL (1ull << 11)
+#define BASE_MEM_COHERENT_SYSTEM (1ull << 10)
+#define BASE_MEM_COHERENT_LOCAL  (1ull << 11)
+/* mali_midg_coherency.h (NOT panthor's enum): 0 = ACE-Lite, 1 = ACE, 31 = NONE. */
+#define KBASE_COHERENCY_ACE_LITE   0
+#define KBASE_COHERENCY_ACE        1
+#define KBASE_COHERENCY_NONE       31
+#define KBASE_COHERENCY_UNREPORTED 0xffffffffu
 
 /* Bit 12: the CPU mapping is cacheable. The GPU does not snoop CPU caches here, so the CPU side
  * needs explicit cache maintenance (PAN_KMOD_BO_FLAG_WB_MMAP). */
@@ -283,6 +289,7 @@ enum kbase_gpuprop {
     * DDK this device runs. */
    KBASE_GPUPROP_RAW_TILER_FEATURES = 51,
    KBASE_GPUPROP_RAW_THREAD_FEATURES = 59,
+   KBASE_GPUPROP_RAW_COHERENCY_MODE = 60,
    KBASE_GPUPROP_TLS_ALLOC = 84,
    /* GPU_FEATURES, from kbase r43 on (absent from r38p1 and older). */
    KBASE_GPUPROP_RAW_GPU_FEATURES = 85,
@@ -325,6 +332,8 @@ struct kbase_kmod_dev {
    uint32_t js0_features;
    /* CSF: queue groups instead of job atoms (kbase UAPI 1.x). */
    bool csf;
+   uint32_t coherency_mode;
+   bool coherent_pools;
    struct drm_panthor_csif_info csif;
    struct kbase_csf_dev *csfq;
 };
@@ -332,6 +341,10 @@ struct kbase_kmod_dev {
 static void kbase_queue_init(struct kbase_queue *q);
 static int kbase_probe_atom_layout_fd(int fd);
 static void kbase_queue_finish(struct kbase_kmod_dev *kdev);
+static struct pan_kmod_bo *kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
+                                                struct pan_kmod_vm *exclusive_vm,
+                                                uint64_t size, uint32_t flags);
+static void kbase_kmod_bo_free(struct pan_kmod_bo *bo);
 static bool kbase_csf_dev_init(struct kbase_kmod_dev *kdev);
 static void kbase_csf_dev_finish(struct kbase_kmod_dev *kdev);
 
@@ -382,7 +395,8 @@ kbase_gpuprop_get(const uint8_t *buf, unsigned size, unsigned want, uint64_t dfl
 }
 
 static bool
-kbase_kmod_query_props(int fd, struct pan_kmod_dev_props *props, uint32_t *js0_features)
+kbase_kmod_query_props(int fd, struct pan_kmod_dev_props *props, uint32_t *js0_features,
+                       uint32_t *coherency_mode)
 {
    struct kbase_ioctl_get_gpuprops req = {0};
 
@@ -422,6 +436,7 @@ kbase_kmod_query_props(int fd, struct pan_kmod_dev_props *props, uint32_t *js0_f
    props->mmu_features = P(RAW_MMU_FEATURES, 0x2830);
    props->l2_features = P(RAW_L2_FEATURES, 0);
    *js0_features = P(RAW_JS_FEATURES_0, 0);
+   *coherency_mode = (uint32_t)P(RAW_COHERENCY_MODE, KBASE_COHERENCY_UNREPORTED);
 
    props->texture_features[0] = P(TEXTURE_FEATURES_0, 0);
    /* DEBUG ONLY: OR extra compressed-format bits into what the GPU reports, to ask the texture
@@ -603,7 +618,8 @@ kbase_kmod_dev_create(int fd, uint32_t flags, const struct pan_kmod_allocator *a
       goto err_free_dev;
    }
 
-   if (!kbase_kmod_query_props(fd, &kbase_dev->base.props, &kbase_dev->js0_features)) {
+   if (!kbase_kmod_query_props(fd, &kbase_dev->base.props, &kbase_dev->js0_features,
+                               &kbase_dev->coherency_mode)) {
       pan_kmod_dev_cleanup(&kbase_dev->base);
       goto err_free_dev;
    }
@@ -623,6 +639,43 @@ kbase_kmod_dev_create(int fd, uint32_t flags, const struct pan_kmod_allocator *a
    } else {
       kbase_dev->atom_layout = kbase_probe_atom_layout_fd(fd);
    }
+   const bool coh_hw =
+      kbase_dev->csf &&
+      (kbase_dev->coherency_mode == KBASE_COHERENCY_ACE_LITE ||
+       kbase_dev->coherency_mode == KBASE_COHERENCY_ACE);
+   const bool pools_wanted = debug_get_bool_option("PANVK_KBASE_COHERENT_POOLS", true);
+   kbase_dev->coherent_pools = coh_hw && pools_wanted;
+
+   const char *not_offered = NULL;
+   if (!debug_get_bool_option("PANVK_KBASE_CACHED_COHERENT", true))
+      not_offered = "PANVK_KBASE_CACHED_COHERENT=0";
+   else if (!coh_hw)
+      not_offered = "needs CSF and ACE-Lite or ACE";
+   else if (!kbase_dmabuf_available())
+      not_offered = "no dma-heap";
+   else {
+      struct pan_kmod_bo *b_sys = kbase_kmod_bo_alloc(
+         &kbase_dev->base, NULL, 4096,
+         PAN_KMOD_BO_FLAG_WB_MMAP | PAN_KMOD_BO_FLAG_IO_COHERENT);
+      if (!b_sys) {
+         not_offered = "kernel refused BASE_MEM_COHERENT_SYSTEM on kbase BO";
+      } else {
+         kbase_kmod_bo_free(b_sys);
+         struct pan_kmod_bo *b_dma = kbase_kmod_bo_alloc(
+            &kbase_dev->base, NULL, 4096,
+            PAN_KMOD_BO_FLAG_WB_MMAP | PAN_KMOD_BO_FLAG_IO_COHERENT |
+               PAN_KMOD_BO_FLAG_KBASE_PLACEABLE);
+         if (!b_dma)
+            not_offered = "kernel refused BASE_MEM_COHERENT_SYSTEM on dma-buf";
+         else
+            kbase_kmod_bo_free(b_dma);
+      }
+   }
+   kbase_dev->base.props.cached_coherent_bos = !not_offered;
+   mesa_logi("kbase: coherency_mode=%u coherent_pools=%u cached_coherent=%s%s",
+             kbase_dev->coherency_mode, (unsigned)kbase_dev->coherent_pools,
+             not_offered ? "off: " : "on", not_offered ? not_offered : "");
+
    return &kbase_dev->base;
 
 err_free_dev:
@@ -903,9 +956,26 @@ kbase_alloc_dmabuf(uint64_t size, bool wb_mmap)
 }
 
 static bool
+kbase_must_be_coherent(uint32_t kmod_flags)
+{
+   const uint32_t both = PAN_KMOD_BO_FLAG_WB_MMAP | PAN_KMOD_BO_FLAG_IO_COHERENT;
+
+   return (kmod_flags & both) == both;
+}
+
+static void
+kbase_coherent_pools_off(struct kbase_kmod_dev *kbase_dev, const char *why)
+{
+   if (kbase_dev->coherent_pools) {
+      kbase_dev->coherent_pools = false;
+      mesa_logw("kbase: disabling coherent pools: %s", why);
+   }
+}
+
+static bool
 kbase_import_dmabuf_into_bo(struct pan_kmod_dev *dev, struct kbase_kmod_bo *bo,
                             int fd, uint64_t min_size, uint32_t flags,
-                            bool own, uint64_t *out_pages)
+                            bool own, uint64_t *out_pages, bool *out_coherent)
 {
    struct kbase_kmod_dev *kbase_dev = container_of(dev, struct kbase_kmod_dev, base);
    const bool csf = kbase_dev->csf;
@@ -915,6 +985,13 @@ kbase_import_dmabuf_into_bo(struct pan_kmod_dev *dev, struct kbase_kmod_bo *bo,
    if (csf && (flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED))
       base_flags |= BASE_MEM_UNCACHED_GPU;
 
+   const bool want_sys_coh =
+      csf && own && (kbase_must_be_coherent(flags) ||
+                     (kbase_dev->coherent_pools && (flags & PAN_KMOD_BO_FLAG_WB_MMAP)));
+   const uint64_t coh_cands[] = {
+      base_flags | BASE_MEM_COHERENT_SYSTEM | BASE_MEM_IMPORT_SHARED,
+      base_flags | BASE_MEM_COHERENT_SYSTEM,
+   };
    const uint64_t csf_cands[] = {
       base_flags | BASE_MEM_COHERENT_LOCAL | BASE_MEM_IMPORT_SHARED,
       base_flags | BASE_MEM_COHERENT_LOCAL,
@@ -922,9 +999,11 @@ kbase_import_dmabuf_into_bo(struct pan_kmod_dev *dev, struct kbase_kmod_bo *bo,
    };
    const uint64_t own_cands[] = {base_flags | BASE_MEM_COHERENT_LOCAL, base_flags};
    const uint64_t foreign_cands[] = {base_flags};
-   const uint64_t *cands = csf ? csf_cands : own ? own_cands : foreign_cands;
-   const unsigned nr_cands = csf ? ARRAY_SIZE(csf_cands)
-                             : own ? ARRAY_SIZE(own_cands) : ARRAY_SIZE(foreign_cands);
+   const uint64_t *cands = want_sys_coh ? coh_cands
+                                        : csf ? csf_cands : own ? own_cands : foreign_cands;
+   const unsigned nr_cands = want_sys_coh ? ARRAY_SIZE(coh_cands)
+                                          : csf ? ARRAY_SIZE(csf_cands)
+                                                : own ? ARRAY_SIZE(own_cands) : ARRAY_SIZE(foreign_cands);
 
    static const unsigned long import_reqs[] = {
       KBASE_IOCTL_MEM_IMPORT, KBASE_IOCTL_MEM_IMPORT_40, KBASE_IOCTL_MEM_IMPORT_32};
@@ -936,7 +1015,7 @@ kbase_import_dmabuf_into_bo(struct pan_kmod_dev *dev, struct kbase_kmod_bo *bo,
    union kbase_ioctl_mem_import req;
    int ret = -1;
 
-   for (unsigned i = p_atomic_read(first); i < nr_cands; i++) {
+   for (unsigned i = want_sys_coh ? 0 : p_atomic_read(first); i < nr_cands; i++) {
       memset(&req, 0, sizeof(req));
       req.in.flags = cands[i];
       req.in.phandle = (uint64_t)(uintptr_t)&dmabuf;
@@ -953,7 +1032,8 @@ kbase_import_dmabuf_into_bo(struct pan_kmod_dev *dev, struct kbase_kmod_bo *bo,
             p_atomic_set(&import_req, r);
       }
       if (!ret) {
-         p_atomic_set(first, i);
+         if (!want_sys_coh)
+            p_atomic_set(first, i);
          if (debug_get_bool_option("KBASE_CSF_DEBUG", false))
             mesa_logi("kbase: MEM_IMPORT flags 0x%" PRIx64 " -> 0x%" PRIx64, cands[i],
                       (uint64_t)req.out.flags);
@@ -962,6 +1042,14 @@ kbase_import_dmabuf_into_bo(struct pan_kmod_dev *dev, struct kbase_kmod_bo *bo,
    }
    if (ret)
       return false;
+
+   if (out_coherent)
+      *out_coherent = (req.out.flags & BASE_MEM_COHERENT_SYSTEM) != 0;
+   if (kbase_must_be_coherent(flags) && !(req.out.flags & BASE_MEM_COHERENT_SYSTEM)) {
+      mesa_logw("kbase: kernel dropped BASE_MEM_COHERENT_SYSTEM from dma-buf import (flags 0x%" PRIx64 ")",
+                (uint64_t)req.out.flags);
+      return false;
+   }
 
    const uint64_t pages = req.out.va_pages;
    if (!(req.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP)) ||
@@ -1025,12 +1113,18 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
       int dmabuf_fd = kbase_alloc_dmabuf(pages * 4096, wb_mmap);
       if (dmabuf_fd >= 0) {
          uint64_t imported_pages = 0;
+         bool got_coherent = false;
          if (kbase_import_dmabuf_into_bo(dev, bo, dmabuf_fd, pages * 4096,
-                                         flags, true, &imported_pages)) {
+                                         flags, true, &imported_pages, &got_coherent)) {
+            uint32_t out_flags = flags;
+            if (got_coherent)
+               out_flags |= PAN_KMOD_BO_FLAG_IO_COHERENT;
+            else if (kbase_dev->coherent_pools && (flags & PAN_KMOD_BO_FLAG_WB_MMAP))
+               kbase_coherent_pools_off(kbase_dev, "dma-buf import dropped BASE_MEM_COHERENT_SYSTEM");
             bo->placeable = true;
             bo->dmabuf_fd = dmabuf_fd;
             pan_kmod_bo_init(&bo->base, dev, exclusive_vm,
-                             pages * 4096, flags,
+                             pages * 4096, out_flags,
                              p_atomic_inc_return(&kbase_dev->next_handle));
             kbase_bo_live_add(bo);
             return &bo->base;
@@ -1070,8 +1164,26 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
    if (kbase_dev->csf && !exec && !grow && (flags & PAN_KMOD_BO_FLAG_KBASE_SYNC))
       req.in.flags = 0xfull | BASE_MEM_SAME_VA | BASE_MEM_CSF_EVENT;
 
+   const bool must_coh = kbase_must_be_coherent(flags);
+   const bool try_coh_pool =
+      !must_coh && kbase_dev->coherent_pools && kbase_dev->csf && !exec && !grow &&
+      !(flags & (PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_GPU_UNCACHED |
+                 PAN_KMOD_BO_FLAG_KBASE_SYNC)) &&
+      (flags & PAN_KMOD_BO_FLAG_WB_MMAP);
+   const bool req_sys_coh = must_coh || try_coh_pool;
+   const uint64_t saved_non_coh_flags = req.in.flags;
+   if (req_sys_coh) {
+      req.in.flags &= ~BASE_MEM_COHERENT_LOCAL;
+      req.in.flags |= BASE_MEM_COHERENT_SYSTEM;
+   }
+
    const union kbase_ioctl_mem_alloc first = req;
    int ret = pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC, &req);
+   if (ret && try_coh_pool) {
+      kbase_coherent_pools_off(kbase_dev, "BASE_MEM_COHERENT_SYSTEM MEM_ALLOC failed");
+      req.in.flags = saved_non_coh_flags;
+      ret = pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC, &req);
+   }
    if (ret && (first.in.flags & BASEP_MEM_GROUP_ID_MASK)) {
       req = first;
       req.in.flags &= ~BASEP_MEM_GROUP_ID_MASK;
@@ -1110,7 +1222,23 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
       bo->gpu_va = (uint64_t)(uintptr_t)anchor;
    }
 
-   pan_kmod_bo_init(&bo->base, dev, exclusive_vm, pages * 4096, flags,
+   if (must_coh && !(req.out.flags & BASE_MEM_COHERENT_SYSTEM)) {
+      mesa_logw("kbase: kernel dropped BASE_MEM_COHERENT_SYSTEM (flags 0x%" PRIx64 ")",
+                (uint64_t)req.out.flags);
+      if (bo->anchor)
+         munmap(bo->anchor, bo->anchor_size);
+      pan_kmod_dev_free(dev, bo);
+      return NULL;
+   }
+   uint32_t out_flags = flags;
+   if (req_sys_coh) {
+      if (req.out.flags & BASE_MEM_COHERENT_SYSTEM)
+         out_flags |= PAN_KMOD_BO_FLAG_IO_COHERENT;
+      else if (try_coh_pool)
+         kbase_coherent_pools_off(kbase_dev, "kernel dropped BASE_MEM_COHERENT_SYSTEM");
+   }
+
+   pan_kmod_bo_init(&bo->base, dev, exclusive_vm, pages * 4096, out_flags,
                     p_atomic_inc_return(&kbase_dev->next_handle));
    kbase_bo_live_add(bo);
    return &bo->base;
@@ -1477,7 +1605,7 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
    bo->placeable = false;
    bo->anchor_size = 0;
    uint64_t pages = 0;
-   if (!kbase_import_dmabuf_into_bo(dev, bo, fd, size, 0, false, &pages)) {
+   if (!kbase_import_dmabuf_into_bo(dev, bo, fd, size, 0, false, &pages, NULL)) {
       mesa_loge("kbase: MEM_IMPORT of dma-buf fd %d failed (err=%d)", fd, errno);
       pan_kmod_dev_free(dev, bo);
       return NULL;
@@ -3453,7 +3581,12 @@ kbase_csf_has_ready(struct kbase_csf_dev *c)
 static unsigned
 kbase_csf_pump(struct kbase_csf_dev *c, bool dbg, int kbase_poll_hint, bool from_bg_thread)
 {
-   pthread_mutex_lock(&c->pump_lock);
+   if (debug_get_bool_option("PANVK_KBASE_PUMP_TRYLOCK", false)) {
+      if (pthread_mutex_trylock(&c->pump_lock) != 0)
+         return 0;
+   } else {
+      pthread_mutex_lock(&c->pump_lock);
+   }
    bool do_read = kbase_poll_hint > 0;
    if (kbase_poll_hint < 0) {
       struct pollfd pfd = {.fd = c->fd, .events = POLLIN};
@@ -3589,7 +3722,9 @@ kbase_csf_direct_begin(struct kbase_csf_dev *c)
 static void
 kbase_csf_direct_wait(struct kbase_csf_dev *c, uint64_t timeout_ns, bool low_latency)
 {
-   const uint64_t max_slice = low_latency ? 1500000ull : 20000000ull;
+   const bool fast_wait = debug_get_bool_option("PANVK_KBASE_FAST_WAIT", false);
+   const uint64_t max_slice = fast_wait ? (low_latency ? 500000ull : 5000000ull)
+                                        : (low_latency ? 1500000ull : 20000000ull);
    const uint64_t deadline = ks_now() + timeout_ns;
    uint64_t rem = timeout_ns;
 

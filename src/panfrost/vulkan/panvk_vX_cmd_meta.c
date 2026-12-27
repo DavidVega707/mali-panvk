@@ -19,6 +19,7 @@
 #include "libpan.h"
 #include "libpan_copy.h"
 #include "libpan_dgc.h"
+#include "util/u_debug.h"
 
 static bool
 copy_to_image_use_gfx_pipeline(struct panvk_image *dst_img)
@@ -39,40 +40,50 @@ copy_to_image_use_gfx_pipeline(struct panvk_image *dst_img)
 /* Compute copies bypass framebuffer CRC tracking, so writes touching the
  * mip-0 CRC region must invalidate its state explicitly.
  */
-static bool
-copy_buffer_to_image_touches_crc(const struct panvk_image *dst_img,
-                                 const VkCopyDeviceMemoryImageInfoKHR *info)
+static void
+invalidate_copy_buffer_to_image_crc(struct cs_builder *b,
+                                    const struct panvk_image *dst_img,
+                                    const VkCopyDeviceMemoryImageInfoKHR *info)
 {
-   if (!panvk_image_plane_crc_header_addr(dst_img))
-      return false;
+   if (!panvk_image_plane_crc_header_addr(dst_img, 0))
+      return;
 
    for (uint32_t i = 0; i < info->regionCount; i++) {
       const VkImageSubresourceLayers *dst = &info->pRegions[i].imageSubresource;
 
       if (dst->mipLevel == 0 &&
-          panvk_plane_index(dst_img, dst->aspectMask) == 0)
-         return true;
+          panvk_plane_index(dst_img, dst->aspectMask) == 0) {
+         uint32_t layer_count = vk_image_subresource_layer_count(&dst_img->vk, dst);
+         for (uint32_t l = 0; l < layer_count; l++) {
+            panvk_per_arch(cmd_invalidate_crc)(
+               b, panvk_image_plane_crc_header_addr(dst_img,
+                                                    dst->baseArrayLayer + l));
+         }
+      }
    }
-
-   return false;
 }
 
-static bool
-copy_image_touches_crc(const struct panvk_image *dst_img,
-                       const VkCopyImageInfo2 *info)
+static void
+invalidate_copy_image_crc(struct cs_builder *b,
+                          const struct panvk_image *dst_img,
+                          const VkCopyImageInfo2 *info)
 {
-   if (!panvk_image_plane_crc_header_addr(dst_img))
-      return false;
+   if (!panvk_image_plane_crc_header_addr(dst_img, 0))
+      return;
 
    for (uint32_t i = 0; i < info->regionCount; i++) {
       const VkImageSubresourceLayers *dst = &info->pRegions[i].dstSubresource;
 
       if (dst->mipLevel == 0 &&
-          panvk_plane_index(dst_img, dst->aspectMask) == 0)
-         return true;
+          panvk_plane_index(dst_img, dst->aspectMask) == 0) {
+         uint32_t layer_count = vk_image_subresource_layer_count(&dst_img->vk, dst);
+         for (uint32_t l = 0; l < layer_count; l++) {
+            panvk_per_arch(cmd_invalidate_crc)(
+               b, panvk_image_plane_crc_header_addr(dst_img,
+                                                    dst->baseArrayLayer + l));
+         }
+      }
    }
-
-   return false;
 }
 #endif /* PAN_ARCH >= 10 */
 
@@ -515,15 +526,20 @@ struct bc_emu_region {
    VkExtent3D extent;
 };
 
+DEBUG_GET_ONCE_BOOL_OPTION(bc_lazy_post, "PANVK_BC_LAZY_POST", false)
+
 static void
-bc_emu_barrier(struct panvk_cmd_buffer *cmdbuf)
+bc_emu_barrier(struct panvk_cmd_buffer *cmdbuf,
+               VkPipelineStageFlags2 src_stage,
+               VkAccessFlags2 src_access)
 {
    const VkMemoryBarrier2 barrier = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-      .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
-      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-      .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .srcStageMask = src_stage,
+      .srcAccessMask = src_access,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
    };
    const VkDependencyInfo dep = {
       .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
@@ -555,7 +571,9 @@ bc_emu_post_barrier(struct panvk_cmd_buffer *cmdbuf)
 
 static void
 bc_emu_transcode(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
-                 const struct bc_emu_region *regions, uint32_t region_count)
+                 const struct bc_emu_region *regions, uint32_t region_count,
+                 VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
+                 bool is_host_refresh)
 {
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
@@ -576,7 +594,7 @@ bc_emu_transcode(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
    }
 
    /* The copy's writes, whichever pipeline made them, before the transcoder reads plane 0. */
-   bc_emu_barrier(cmdbuf);
+   bc_emu_barrier(cmdbuf, src_stage, src_access);
 
    struct panvk_cmd_meta_compute_save_ctx save = {0};
    meta_compute_start(cmdbuf, &save);
@@ -682,8 +700,11 @@ bc_emu_transcode(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
    if (result != VK_SUCCESS)
       vk_command_buffer_set_error(&cmdbuf->vk, result);
 
-   /* The new plane 1 before anything samples it. */
-   bc_emu_post_barrier(cmdbuf);
+   /* The new plane 1 before anything samples it. When PANVK_BC_LAZY_POST is
+    * enabled on CmdCopy*, skip the post-barrier for A/B testing (host refresh
+    * always emits it). */
+   if (is_host_refresh || !debug_get_option_bc_lazy_post())
+      bc_emu_post_barrier(cmdbuf);
 }
 
 /* Every mip level, layer and slice of a linear image, from what its plane 0 holds now. */
@@ -699,7 +720,10 @@ bc_emu_refresh_image(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img)
          .extent = vk_image_mip_level_extent(&img->vk, l),
       };
    }
-   bc_emu_transcode(cmdbuf, img, regions, levels);
+   bc_emu_transcode(cmdbuf, img, regions, levels,
+                    VK_PIPELINE_STAGE_2_HOST_BIT,
+                    VK_ACCESS_2_HOST_WRITE_BIT,
+                    true);
    STACK_ARRAY_FINISH(regions);
 }
 
@@ -812,12 +836,11 @@ panvk_per_arch(CmdCopyMemoryToImageKHR)(
 
       meta_compute_start(cmdbuf, &save);
 #if PAN_ARCH >= 10
-      if (copy_buffer_to_image_touches_crc(img, pCopyMemoryInfo)) {
+      {
          struct cs_builder *b =
             panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
 
-         panvk_per_arch(cmd_invalidate_crc)(
-            b, panvk_image_plane_crc_header_addr(img));
+         invalidate_copy_buffer_to_image_crc(b, img, pCopyMemoryInfo);
       }
 #endif
       vk_meta_copy_memory_to_image(&cmdbuf->vk, &dev->meta,
@@ -834,7 +857,13 @@ panvk_per_arch(CmdCopyMemoryToImageKHR)(
          regions[i] = (struct bc_emu_region){r->imageSubresource, r->imageOffset,
                                              r->imageExtent};
       }
-      bc_emu_transcode(cmdbuf, img, regions, n);
+      const VkPipelineStageFlags2 src_stage =
+         use_gfx_pipeline ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+                          : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      const VkAccessFlags2 src_access =
+         use_gfx_pipeline ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+                          : VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+      bc_emu_transcode(cmdbuf, img, regions, n, src_stage, src_access, false);
       STACK_ARRAY_FINISH(regions);
    }
 }
@@ -1031,12 +1060,11 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
 
       meta_compute_start(cmdbuf, &save);
 #if PAN_ARCH >= 10
-      if (copy_image_touches_crc(dst_img, pCopyImageInfo)) {
+      {
          struct cs_builder *b =
             panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
 
-         panvk_per_arch(cmd_invalidate_crc)(
-            b, panvk_image_plane_crc_header_addr(dst_img));
+         invalidate_copy_image_crc(b, dst_img, pCopyImageInfo);
       }
 #endif
       vk_meta_copy_image(&cmdbuf->vk, &dev->meta, pCopyImageInfo,
@@ -1057,7 +1085,13 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
             r->dstSubresource, r->dstOffset,
             {r->extent.width * 4 / sbw, r->extent.height * 4 / sbh, r->extent.depth}};
       }
-      bc_emu_transcode(cmdbuf, dst_img, regions, n);
+      const VkPipelineStageFlags2 src_stage =
+         use_gfx_pipeline ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+                          : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      const VkAccessFlags2 src_access =
+         use_gfx_pipeline ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+                          : VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+      bc_emu_transcode(cmdbuf, dst_img, regions, n, src_stage, src_access, false);
       STACK_ARRAY_FINISH(regions);
    }
 }

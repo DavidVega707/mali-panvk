@@ -17,7 +17,9 @@
 
 #if DETECT_OS_ANDROID
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -164,7 +166,17 @@ static void
 panvk_android_disk_cache_dir(void)
 {
    char dir[512] = {0};
+   const char *home = getenv("HOME");
    const char *t = getenv("TMPDIR");
+
+   if (home && !strncmp(home, "/data/", 6) && access(home, W_OK) == 0) {
+      snprintf(dir, sizeof(dir), "%s/.cache", home);
+      if (mkdir(dir, 0700) == 0 || errno == EEXIST) {
+         disk_cache_set_default_dir(dir);
+         return;
+      }
+      dir[0] = '\0';
+   }
 
    if (t && !strncmp(t, "/data/", 6) && access(t, W_OK) == 0) {
       snprintf(dir, sizeof(dir), "%s", t);
@@ -225,6 +237,8 @@ init_shader_caches(struct panvk_physical_device *device,
    _mesa_blake3_update(&blake3_ctx, &device->kmod.dev->props.gpu_id,
                      sizeof(device->kmod.dev->props.gpu_id));
 
+   if (device->tess_pull)
+      _mesa_blake3_update(&blake3_ctx, "tess_pull1", sizeof("tess_pull1"));
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
 
@@ -242,7 +256,11 @@ init_shader_caches(struct panvk_physical_device *device,
    char timestamp[BLAKE3_HEX_LEN];
    _mesa_blake3_format(timestamp, instance->driver_build_sha);
 
-   const uint64_t driver_flags = pan_get_compiler_flags(pan_arch(gpu_id));
+   /* The compiler flags take the low 32 bits. PANVK_DEBUG=no_push_ubo changes
+    * what shaders compile to (pushed UBO words), so it gets a key of its own. */
+   const uint64_t driver_flags = pan_get_compiler_flags(pan_arch(gpu_id)) |
+                                 (PANVK_DEBUG(NO_PUSH_UBO) ? BITFIELD64_BIT(32) : 0) |
+                                 (device->tess_pull ? BITFIELD64_BIT(33) : 0);
 #if DETECT_OS_ANDROID
    panvk_android_disk_cache_dir();
 #endif
@@ -438,6 +456,20 @@ get_device_heaps(struct panvk_physical_device *device,
          host_cached_not_coherent_type;
    }
 
+   /* Emulators ask for all four flags first. Keep it last so searches that
+    * pick one of the earlier types keep the same index. */
+   if (!PANVK_DEBUG(NO_WB_MMAP) &&
+       device->kmod.dev->props.cached_coherent_bos) {
+      assert(device->memory.type_count < ARRAY_SIZE(device->memory.types));
+      device->memory.types[device->memory.type_count++] = (VkMemoryType) {
+         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+         .heapIndex = 0,
+      };
+   }
+
    const uint64_t request_va =
       PANVK_DEBUG(NO_EXTENDED_VA_RANGE) ? 1ull << 32 : 1ull << 48;
    device->memory.max_supported_va =
@@ -609,14 +641,22 @@ panvk_physical_device_init(struct panvk_physical_device *device,
    device->vega_rt_fix = arch == 12 && pan_kmod_dev_is_kbase(device->kmod.dev) &&
       debug_get_bool_option("VEGAVK_RT_FIX", true);
    device->vega_trace = debug_get_bool_option("VEGAVK_TRACE", false);
+   device->tess_scratch = arch == 12 && pan_kmod_dev_is_kbase(device->kmod.dev) &&
+                          debug_get_bool_option("PANVK_TESS_SCRATCH", true);
+   device->tess_pull = device->tess_scratch &&
+                           debug_get_bool_option("PANVK_TESS_INDEXED", true);
+   device->tess_trace = debug_get_bool_option("PANVK_TESS_TRACE", false);
+   if (device->tess_trace)
+      mesa_logi("VegaER2 scratch=%u pull=%u", device->tess_scratch,
+                device->tess_pull);
    struct vk_features supported_features;
    panvk_arch_dispatch(arch, get_physical_device_features, instance,
                        device, &supported_features);
 
-   mesa_logi("VegaVK 1.2.6-exp-sparse base=eb0b689a arch=%u rt_fix=%u sparse=%u lazy=%u bind_skip=%u placed=%u",
+   mesa_logi("VegaVK v1.4 arch=%u rt_fix=%u sparse=%u lazy=%u bind_skip=%u placed=%u cached_coh=%u",
              arch, device->vega_rt_fix, supported_features.sparseBinding,
              panvk_lazy_inval_enabled(), panvk_bind_skip_enabled(),
-             supported_features.memoryMapPlaced);
+             supported_features.memoryMapPlaced, (unsigned)device->kmod.dev->props.cached_coherent_bos);
    struct vk_physical_device_dispatch_table dispatch_table;
    vk_physical_device_dispatch_table_from_entrypoints(
       &dispatch_table, &panvk_physical_device_entrypoints, true);
