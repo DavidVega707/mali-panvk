@@ -4327,10 +4327,19 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
 
    const bool indexed = draw->index.index_size != 0;
    const bool indirect = draw->indirect.buffer_dev_addr != 0;
+   const unsigned isz = draw->index.index_size;
+   const struct panvk_physical_device *phys = to_panvk_physical_device(dev->vk.physical);
+   const bool pull =
+      mode == GS_EMULATION_XFB && phys->tess_pull && vs->gs.tess_pull &&
+      indexed && !indirect && !cmdbuf->state.gfx.xfb.active &&
+      (isz == 1 || isz == 2 || isz == 4) && !draw->index.restart_enable &&
+      draw->index.buffer_dev_addr && !(draw->index.buffer_dev_addr & (isz - 1)) &&
+      (uint64_t)draw->index.offset + draw->vertex.count <= draw->index.buffer_size / isz;
    const uint32_t vpp = MAX2(gs->gs.input_verts_per_prim, 1);
    const uint32_t max_vertices = PANVK_GS_INDIRECT_MAX_PRIMS * vpp + vpp;
    uint32_t inst = draw->instance.count;
-   uint32_t recs = indexed ? gs_index_records(cmdbuf, draw) : draw->vertex.count;
+   uint32_t recs = pull ? draw->vertex.count
+                        : (indexed ? gs_index_records(cmdbuf, draw) : draw->vertex.count);
    uint32_t prims_per_instance = gs_prims_per_instance(draw, gs);
    uint32_t in_prims = prims_per_instance * inst;
    if (indirect) {
@@ -4407,8 +4416,9 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
    cmdbuf->state.gfx.sysvals.gs_io.pos = in_pos.gpu;
    cmdbuf->state.gfx.sysvals.gs_io.general = in_gen.gpu;
    cmdbuf->state.gfx.sysvals.gs_io.instance_stride = recs;
-   cmdbuf->state.gfx.sysvals.gs_io.pull_size = 0;
-   cmdbuf->state.gfx.sysvals.gs_io.pull_ib = 0;
+   cmdbuf->state.gfx.sysvals.gs_io.pull_size = pull ? isz : 0;
+   cmdbuf->state.gfx.sysvals.gs_io.pull_ib =
+      pull ? draw->index.buffer_dev_addr + (uint64_t)draw->index.offset * isz : 0;
    if (prepare_descs(cmdbuf, draw) != VK_SUCCESS)
       return;
    if (indirect) {
@@ -4492,16 +4502,17 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
       .in_general_stride = vs->gs.rec_stride,
       .out_general_stride = out_rec->gs.rec_stride,
       .num_input_prims = in_prims,
-      .index_buf = indexed ? draw->index.buffer_dev_addr +
-                                (uint64_t)draw->index.offset * draw->index.index_size
-                           : 0,
+      .index_buf = (indexed && !pull)
+                      ? draw->index.buffer_dev_addr +
+                           (uint64_t)draw->index.offset * draw->index.index_size
+                      : 0,
       .indirect_cmd = indirect ? setup.gpu + offsetof(struct libpan_gs_indirect, out_cmd) : 0,
       .vertex_dcd = indirect ? setup.gpu + offsetof(struct libpan_gs_indirect, dcd) : 0,
       .index_min = indirect ? setup.gpu + offsetof(struct libpan_gs_indirect, zero) : 0,
       .in_pos_desc = indirect ? setup.gpu + offsetof(struct libpan_gs_indirect, pos_desc) : 0,
       .in_general_desc =
          indirect ? setup.gpu + offsetof(struct libpan_gs_indirect, gen_desc) : 0,
-      .index_size = draw->index.index_size,
+      .index_size = pull ? 0 : draw->index.index_size,
       .topology = gs_topology(draw->prim),
       .prims_per_instance = prims_per_instance,
       .instance_stride = inst > 1 ? recs : 0,

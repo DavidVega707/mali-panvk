@@ -57,6 +57,7 @@
 
 #if DETECT_OS_ANDROID
 #  define LOG_TAG "MESA"
+#  include <pthread.h>
 #  include <unistd.h>
 #  include <android/log.h>
 #  include <sys/system_properties.h>
@@ -224,10 +225,35 @@ static struct {
 } os_android_option_cache[OS_ANDROID_OPTION_CACHE_SIZE];
 static unsigned os_android_option_cache_count;
 static simple_mtx_t os_android_option_cache_mtx = SIMPLE_MTX_INITIALIZER;
+static simple_mtx_t options_tbl_mtx;
+
+static void
+os_option_atfork_prepare(void)
+{
+   simple_mtx_lock(&options_tbl_mtx);
+   simple_mtx_lock(&os_android_option_cache_mtx);
+}
+
+static void
+os_option_atfork_unlock(void)
+{
+   simple_mtx_unlock(&os_android_option_cache_mtx);
+   simple_mtx_unlock(&options_tbl_mtx);
+}
+
+static void
+os_option_register_atfork(void)
+{
+   pthread_atfork(os_option_atfork_prepare, os_option_atfork_unlock,
+                  os_option_atfork_unlock);
+}
+
+static util_once_flag os_option_atfork_once = UTIL_ONCE_FLAG_INIT;
 
 static const char *
 os_get_android_option(const char *name)
 {
+   util_call_once(&os_option_atfork_once, os_option_register_atfork);
    const char *ret;
    simple_mtx_lock(&os_android_option_cache_mtx);
    for (unsigned i = 0; i < os_android_option_cache_count; i++) {
@@ -349,6 +375,9 @@ options_tbl_fini(void)
 const char *
 os_get_option_cached(const char *name)
 {
+#if DETECT_OS_ANDROID
+   util_call_once(&os_option_atfork_once, os_option_register_atfork);
+#endif
    const char *opt = NULL;
    simple_mtx_lock(&options_tbl_mtx);
    if (options_tbl_exited) {

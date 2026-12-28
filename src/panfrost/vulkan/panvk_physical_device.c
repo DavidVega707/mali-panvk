@@ -610,7 +610,7 @@ panvk_physical_device_init(struct panvk_physical_device *device,
    const char *model_name = device->model->name;
    if (!strncmp(model_name, "Mali-", 5))
       model_name += 5;
-   snprintf(device->name, sizeof(device->name), "PanVK-%s MC%u", model_name, core_count);
+   snprintf(device->name, sizeof(device->name), "Mali-%s MC%u", model_name, core_count);
 
    result = get_core_masks(device, instance);
    if (result != VK_SUCCESS)
@@ -653,7 +653,7 @@ panvk_physical_device_init(struct panvk_physical_device *device,
    panvk_arch_dispatch(arch, get_physical_device_features, instance,
                        device, &supported_features);
 
-   mesa_logi("VegaVK v1.4 arch=%u rt_fix=%u sparse=%u lazy=%u bind_skip=%u placed=%u cached_coh=%u",
+   mesa_logi("VegaVK v1.4.1 arch=%u rt_fix=%u sparse=%u lazy=%u bind_skip=%u placed=%u cached_coh=%u",
              arch, device->vega_rt_fix, supported_features.sparseBinding,
              panvk_lazy_inval_enabled(), panvk_bind_skip_enabled(),
              supported_features.memoryMapPlaced, (unsigned)device->kmod.dev->props.cached_coherent_bos);

@@ -333,6 +333,59 @@ panvk_image_get_mod_from_list(struct panvk_image *image,
    return DRM_FORMAT_MOD_INVALID;
 }
 
+/* Lossless layout experiment for private single-sample FP16 render targets.
+ * Opt-in via PANVK_HDR_LAYOUT (default 0 = unchanged modifier selection).
+ */
+DEBUG_GET_ONCE_NUM_OPTION(hdr_layout, "PANVK_HDR_LAYOUT", 0)
+DEBUG_GET_ONCE_BOOL_OPTION(hdr_trace, "PANVK_HDR_TRACE", false)
+
+static uint64_t
+panvk_hdr_mod(struct panvk_image *image, const struct pan_image_usage *iusage,
+              uint64_t normal)
+{
+   const struct vk_image *vk = &image->vk;
+   if (vk->format != VK_FORMAT_R16G16B16A16_SFLOAT ||
+       vk->image_type != VK_IMAGE_TYPE_2D || vk->tiling != VK_IMAGE_TILING_OPTIMAL ||
+       (uint64_t)vk->extent.width * vk->extent.height < 1920u * 1080u ||
+       vk->samples != VK_SAMPLE_COUNT_1_BIT || vk->array_layers != 1 ||
+       vk->mip_levels != 1 || vk->create_flags || vk->external_handle_types ||
+       vk->compr_flags || iusage->wsi || !(iusage->bind & PAN_BIND_RENDER_TARGET) ||
+       !(iusage->bind & PAN_BIND_SAMPLER_VIEW) || iusage->host_copy ||
+       (iusage->bind & PAN_BIND_STORAGE_IMAGE))
+      return normal;
+
+   const struct panvk_physical_device *phys =
+      to_panvk_physical_device(vk->base.device->physical);
+   if (pan_arch(phys->kmod.dev->props.gpu_id) != 12)
+      return normal;
+
+   const int64_t mode = debug_get_option_hdr_layout();
+   const uint64_t base = DRM_FORMAT_MOD_ARM_AFBC(
+      AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 | AFBC_FORMAT_MOD_SPARSE);
+   const uint64_t candidates[] = {
+      normal,
+      DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED,
+      base | AFBC_FORMAT_MOD_TILED | AFBC_FORMAT_MOD_SC,
+      base | AFBC_FORMAT_MOD_YTR,
+      base,
+      base | AFBC_FORMAT_MOD_SPLIT,
+   };
+
+   uint64_t selected = normal;
+   if (mode > 0 && mode < (int64_t)ARRAY_SIZE(candidates) &&
+       drm_is_afbc(normal) &&
+       (mode != 2 || normal == (candidates[2] | AFBC_FORMAT_MOD_YTR)) &&
+       panvk_image_can_use_mod(image, iusage, candidates[mode], false))
+      selected = candidates[mode];
+
+   if (debug_get_option_hdr_trace())
+      fprintf(stderr, "panvk HDR %ux%u layout=%lld default=%#llx selected=%#llx\n",
+              vk->extent.width, vk->extent.height, (long long)mode,
+              (unsigned long long)normal, (unsigned long long)selected);
+
+   return selected;
+}
+
 static uint64_t
 panvk_image_get_mod(struct panvk_image *image,
                     const VkImageCreateInfo *pCreateInfo)
@@ -364,7 +417,8 @@ panvk_image_get_mod(struct panvk_image *image,
       return DRM_FORMAT_MOD_LINEAR;
 
    /* Without external dependencies, pick the best modifier that supports the image. */
-   return panvk_image_get_mod_from_list(image, &iusage, NULL, 0);
+   const uint64_t normal = panvk_image_get_mod_from_list(image, &iusage, NULL, 0);
+   return panvk_hdr_mod(image, &iusage, normal);
 }
 
 static bool

@@ -443,6 +443,9 @@ util_queue_init(struct util_queue *queue,
    queue->num_threads = 1;
    queue->max_jobs = max_jobs;
    queue->global_data = global_data;
+#if DETECT_OS_POSIX
+   queue->pid = getpid();
+#endif
 
    (void) mtx_init(&queue->lock, mtx_plain);
 
@@ -503,6 +506,15 @@ util_queue_kill_threads(struct util_queue *queue, unsigned keep_num_threads,
          mtx_unlock(&queue->lock);
       return;
    }
+
+#if DETECT_OS_POSIX
+   if (queue->pid && queue->pid != getpid()) {
+      queue->num_threads = keep_num_threads;
+      if (!locked)
+         mtx_unlock(&queue->lock);
+      return;
+   }
+#endif
 
    unsigned old_num_threads = queue->num_threads;
    /* Setting num_threads is what causes the threads to terminate.
@@ -570,6 +582,16 @@ util_queue_add_job_locked(struct util_queue *queue,
        */
       return;
    }
+
+#if DETECT_OS_POSIX
+   if (queue->pid && queue->pid != getpid()) {
+      if (!locked)
+         mtx_unlock(&queue->lock);
+      if (cleanup)
+         cleanup(job, queue->global_data, -1);
+      return;
+   }
+#endif
 
    if (fence)
       util_queue_fence_reset(fence);
@@ -710,6 +732,13 @@ util_queue_finish(struct util_queue *queue)
       mtx_unlock(&queue->lock);
       return;
    }
+
+#if DETECT_OS_POSIX
+   if (queue->pid && queue->pid != getpid()) {
+      mtx_unlock(&queue->lock);
+      return;
+   }
+#endif
 
    /* We need to disable adding new threads in util_queue_add_job because
     * the finish operation requires a fixed number of threads.

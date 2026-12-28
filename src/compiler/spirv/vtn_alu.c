@@ -519,10 +519,13 @@ handle_conversion_opts(struct vtn_builder *b, UNUSED struct vtn_value *val,
 }
 
 static bool
-vtn_alu_op_mediump_16bit(struct vtn_builder *b, SpvOp opcode, struct vtn_value *dest_val)
+vtn_alu_op_mediump_16bit(struct vtn_builder *b, SpvOp opcode,
+                         struct vtn_value *dest_val,
+                         const struct glsl_type *dest_type)
 {
    if (!b->options->mediump_16bit_alu ||
-       !vtn_has_decoration(b, dest_val, SpvDecorationRelaxedPrecision))
+       !vtn_has_decoration(b, dest_val, SpvDecorationRelaxedPrecision) ||
+       glsl_base_type_is_integer(glsl_get_base_type(dest_type)))
       return false;
 
    switch (opcode) {
@@ -759,7 +762,7 @@ vtn_handle_alu(struct vtn_builder *b, SpvOp opcode,
       return;
    }
 
-   bool mediump_16bit = vtn_alu_op_mediump_16bit(b, opcode, dest_val);
+   bool mediump_16bit = vtn_alu_op_mediump_16bit(b, opcode, dest_val, dest_type);
 
    /* Collect the various SSA sources */
    const unsigned num_inputs = count - 3;

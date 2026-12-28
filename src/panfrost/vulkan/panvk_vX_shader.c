@@ -1399,12 +1399,17 @@ v9_pull_vertex(nir_shader *nir)
    nir_def *size = load_sysval(&b, graphics, 32, gs_io.pull_size);
    nir_push_if(&b, nir_ine_imm(&b, ib, 0));
    nir_def *addr = nir_iadd(&b, ib, nir_u2u64(&b, nir_imul(&b, raw, size)));
+   nir_push_if(&b, nir_ieq_imm(&b, size, 1));
+   nir_def *byte_idx = nir_u2u32(&b, nir_load_global(&b, 1, 8, addr, .align_mul = 1));
+   nir_push_else(&b, NULL);
    nir_push_if(&b, nir_ieq_imm(&b, size, 2));
    nir_def *short_idx = nir_u2u32(&b, nir_load_global(&b, 1, 16, addr, .align_mul = 2));
    nir_push_else(&b, NULL);
    nir_def *long_idx = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
    nir_pop_if(&b, NULL);
-   nir_def *idx = nir_if_phi(&b, short_idx, long_idx);
+   nir_def *wide_idx = nir_if_phi(&b, short_idx, long_idx);
+   nir_pop_if(&b, NULL);
+   nir_def *idx = nir_if_phi(&b, byte_idx, wide_idx);
    nir_pop_if(&b, NULL);
    nir_def *vertex = nir_if_phi(&b, idx, raw);
    nir_progress(true, impl, nir_metadata_none);
@@ -2787,8 +2792,11 @@ panvk_compile_shader(struct panvk_device *dev,
          if ((info->next_stage_mask & (VK_SHADER_STAGE_GEOMETRY_BIT |
                                        VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)) ||
              v == PANVK_VS_VARIANT_POLY_REC) {
-            variant->gs.tess_pull = phys_dev->tess_pull && !vs_app_writes_mem &&
-                                    (info->next_stage_mask & VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT);
+            variant->gs.tess_pull =
+               phys_dev->tess_pull &&
+               ((!vs_app_writes_mem &&
+                 (info->next_stage_mask & VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)) ||
+                (v == PANVK_VS_VARIANT_POLY_REC && vs_writes_mem));
             v9_lower_vs_for_gs(nir, variant);
             struct pan_compile_inputs gs_inputs = inputs;
             gs_inputs.no_idvs = true;

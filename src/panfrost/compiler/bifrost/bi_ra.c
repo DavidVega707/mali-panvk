@@ -1994,6 +1994,65 @@ bi_ra_lower(bi_context *ctx, unsigned first_reg)
    squeeze_index(ctx);
 }
 
+/* Vectorize runs of literal scratch initializers after SSA spilling.
+ * Only cross the immediate materializations themselves. The four stores
+ * must cover exactly one aligned TLS line with identical access flags.
+ */
+static void
+bi_pack_tls_literals(bi_context *ctx)
+{
+   bi_index zero = bi_fau(BIR_FAU_IMMEDIATE, false);
+
+   bi_foreach_block(ctx, block) {
+      bi_instr *stores[4], *imm = NULL;
+      unsigned n = 0;
+
+      bi_foreach_instr_in_block_safe(block, I) {
+         if (I->op == BI_OPCODE_IADD_IMM_I32 &&
+             bi_is_value_equiv(I->src[0], zero)) {
+            if (imm)
+               n = 0;
+            imm = I;
+            continue;
+         }
+
+         if (!imm || imm->patch_imm_const_offset ||
+             I->op != BI_OPCODE_STORE_I32 || I->seg != BI_SEG_TL ||
+             !bi_is_value_equiv(I->src[0], imm->dest[0]) ||
+             !bi_is_value_equiv(I->src[1], bi_tls_ptr(false)) ||
+             !bi_is_value_equiv(I->src[2], bi_tls_ptr(true))) {
+            imm = NULL;
+            n = 0;
+            continue;
+         }
+
+         imm = NULL;
+         if ((I->byte_offset & 15) == 0)
+            n = 0;
+         else if (!n || I->byte_offset != stores[n - 1]->byte_offset + 4 ||
+                  I->mem_access != stores[0]->mem_access) {
+            n = 0;
+            continue;
+         }
+
+         stores[n++] = I;
+         if (n == 4) {
+            bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
+            bi_instr *vec = bi_collect_i32_to(&b, bi_temp(ctx), 4);
+            for (unsigned j = 0; j < 4; ++j)
+               vec->src[j] = stores[j]->src[0];
+
+            I->op = BI_OPCODE_STORE_I128;
+            I->src[0] = vec->dest[0];
+            I->byte_offset = stores[0]->byte_offset;
+            for (unsigned j = 0; j < 3; ++j)
+               bi_remove_instruction(stores[j]);
+            n = 0;
+         }
+      }
+   }
+}
+
 #define BI_SPILL_HEADROOM             8
 #define BI_SPILL_HEADROOM_HIGH_DEMAND 16
 #define BI_SPILL_HIGH_DEMAND          128
@@ -2036,13 +2095,20 @@ bi_register_allocate(bi_context *ctx)
             UNREACHABLE("Blend shaders may not spill");
 
          unsigned spill_to = regs_to_use;
+         /* Large private arrays can push demand above the high-demand
+          * threshold even when the extra headroom costs more spills than
+          * it saves. Keep the usual eight free registers for these shaders.
+          */
+         bool large_tls = ctx->arch == 12 && spill_count >= 4096;
          if (regs_to_use == BI_MAX_REGS) {
-            spill_to -= register_demand > BI_SPILL_HIGH_DEMAND
+            spill_to -= !large_tls && register_demand > BI_SPILL_HIGH_DEMAND
                            ? BI_SPILL_HEADROOM_HIGH_DEMAND
                            : BI_SPILL_HEADROOM;
          }
 
          bi_spill_ssa(ctx, spill_to);
+         if (ctx->arch == 12 && spill_count >= 16)
+            bi_pack_tls_literals(ctx);
          spill_count += bi_lower_spill(ctx, spill_count);
 
          /* By default, we use packed TLS addressing on Valhall.

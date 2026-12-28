@@ -171,6 +171,58 @@ assign_tls_locations(struct lower_spill_ctx *ctx, uint32_t tls_base)
    }
 }
 
+/* SSA spilling materializes constant phi inputs into private memory.
+ * Out-of-SSA can emit the same literal directly on the incoming edge.
+ * Restrict this to single-use scalar chains so both producers disappear.
+ */
+static void
+remat_phi_literals(bi_context *ctx, const uint32_t *sizes, void *memctx)
+{
+   bi_instr **defs = rzalloc_array(memctx, bi_instr *, ctx->ssa_alloc);
+   unsigned *uses = rzalloc_array(memctx, unsigned, ctx->ssa_alloc);
+   bi_index zero = bi_fau(BIR_FAU_IMMEDIATE, false);
+
+   bi_foreach_instr_global(ctx, I) {
+      bi_foreach_ssa_dest(I, d)
+         defs[I->dest[d].value] = I;
+      bi_foreach_ssa_src(I, s)
+         uses[I->src[s].value]++;
+   }
+
+   bi_foreach_block(ctx, block) {
+      bi_foreach_instr_in_block(block, I) {
+         if (I->op != BI_OPCODE_PHI)
+            break;
+         if (sizes[I->dest[0].value] != 1)
+            continue;
+
+         bi_foreach_ssa_src(I, s) {
+            bi_index src = I->src[s];
+            bi_instr *store = defs[src.value];
+            if (!src.memory || uses[src.value] != 1 || !store ||
+                store->op != BI_OPCODE_MEMMOV ||
+                !bi_is_value_equiv(src, store->dest[0]))
+               continue;
+
+            bi_index val = store->src[0];
+            if (val.type != BI_INDEX_NORMAL || val.memory || uses[val.value] != 1)
+               continue;
+
+            bi_instr *imm = defs[val.value];
+            if (!imm || imm->patch_imm_const_offset ||
+                imm->op != BI_OPCODE_IADD_IMM_I32 ||
+                !bi_is_value_equiv(imm->src[0], zero) ||
+                !bi_is_value_equiv(val, imm->dest[0]))
+               continue;
+
+            I->src[s] = bi_imm_u32(imm->index);
+            bi_remove_instruction(store);
+            bi_remove_instruction(imm);
+         }
+      }
+   }
+}
+
 unsigned
 bi_lower_spill(bi_context* ctx, uint32_t tls_base) {
    void* memctx = ralloc_context(NULL);
@@ -180,6 +232,8 @@ bi_lower_spill(bi_context* ctx, uint32_t tls_base) {
    memset(tls_loc, 0xff, sizeof(uint32_t) * ctx->ssa_alloc);
 
    bi_record_sizes(ctx, sizes);
+   if (ctx->arch == 12)
+      remat_phi_literals(ctx, sizes, memctx);
 
    struct lower_spill_ctx lctx = {
       .shader = ctx,

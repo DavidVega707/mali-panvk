@@ -42,7 +42,12 @@
 #include "util/macros.h"
 #include "util/os_time.h"
 #include "util/u_atomic.h"
+#include "util/detect_os.h"
 #include "util/u_thread.h"
+#if DETECT_OS_POSIX
+#include <sys/types.h>
+#include <unistd.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -241,6 +246,10 @@ struct util_queue {
    size_t total_jobs_size;  /* memory use of all jobs in the queue */
    struct util_queue_job *jobs;
    void *global_data;
+
+#if DETECT_OS_POSIX
+   pid_t pid;
+#endif
 
    /* for cleanup at exit(), protected by exit_mutex */
    struct list_head head;
