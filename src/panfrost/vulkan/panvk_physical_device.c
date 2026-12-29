@@ -95,6 +95,9 @@ create_kmod_dev(struct panvk_physical_device *device,
    /* A NULL drm_device means the kbase path: a stock Arm Android device has no /dev/dri at all,
     * and its GPU is ARM's proprietary kbase at PANVK_KBASE_PATH. pan_kmod_dev_create identifies
     * the node itself. */
+   if (drm_device && !(drm_device->available_nodes & (1 << DRM_NODE_RENDER)))
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+
    const char *path =
       drm_device ? drm_device->nodes[DRM_NODE_RENDER] : PANVK_KBASE_PATH;
    int fd = open(path, O_RDWR | O_CLOEXEC);
