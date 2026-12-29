@@ -1682,7 +1682,7 @@ bifrost_dump_shader(nir_shader *nir, struct util_dynarray *binary,
       fclose(dump_stream);
 }
 
-static void
+static bool
 kraid_compile_variant(nir_shader *nir,
                       const struct pan_compile_inputs *inputs,
                       struct util_dynarray *binary,
@@ -1691,7 +1691,7 @@ kraid_compile_variant(nir_shader *nir,
 {
    unsigned offset = binary->size;
    if ((offset == 0) && (idvs == KRAID_IDVS_VARYING))
-      return;
+      return true;
 
    nir_shader *clone = NULL;
 
@@ -1722,11 +1722,17 @@ kraid_compile_variant(nir_shader *nir,
       }
    }
 
+   bool ok = false;
 #ifdef WITH_PANFROST_RUST
-      kraid_compile_nir(nir, inputs, binary, info, idvs);
+   ok = kraid_compile_nir(nir, inputs, binary, info, idvs);
 #else
-      UNREACHABLE("Must have rust enabled");
+   UNREACHABLE("Must have rust enabled");
 #endif
+
+   if (!ok) {
+      ralloc_free(clone);
+      return false;
+   }
 
    if (idvs == KRAID_IDVS_VARYING) {
       info->vs.secondary_enable = (binary->size > offset);
@@ -1736,6 +1742,7 @@ kraid_compile_variant(nir_shader *nir,
    }
 
    ralloc_free(clone);
+   return true;
 }
 
 void
@@ -1774,7 +1781,11 @@ bifrost_compile_shader_nir(nir_shader *nir,
    info->fau.reserved = inputs->fau.reserved;
    info->fau.count = inputs->fau.reserved;
 
+   bool compiled_with_kraid = false;
    if (bi_use_kraid(nir, arch)) {
+      const unsigned orig_binary_size = binary->size;
+      const struct pan_shader_info orig_info = *info;
+
       if (inputs->fau.pushable_ubos && inputs->fau.reserved == 0) {
          NIR_PASS(_, nir, pan_nir_opt_push_ubo, inputs->fau.pushable_ubos,
                   &info->fau, &info->ubo_mask);
@@ -1782,25 +1793,37 @@ bifrost_compile_shader_nir(nir_shader *nir,
 
       if (nir->info.stage == MESA_SHADER_VERTEX && info->vs.idvs) {
          /* On 5th Gen, IDVS is only in one binary */
-         if (arch >= 12)
-            kraid_compile_variant(nir, inputs, binary, info, KRAID_IDVS_ALL);
-         else {
-            kraid_compile_variant(nir, inputs, binary, info, KRAID_IDVS_POSITION);
-            kraid_compile_variant(nir, inputs, binary, info, KRAID_IDVS_VARYING);
+         if (arch >= 12) {
+            compiled_with_kraid =
+               kraid_compile_variant(nir, inputs, binary, info, KRAID_IDVS_ALL);
+         } else {
+            compiled_with_kraid =
+               kraid_compile_variant(nir, inputs, binary, info, KRAID_IDVS_POSITION) &&
+               kraid_compile_variant(nir, inputs, binary, info, KRAID_IDVS_VARYING);
          }
       } else {
-         kraid_compile_variant(nir, inputs, binary, info, KRAID_IDVS_NONE);
+         compiled_with_kraid =
+            kraid_compile_variant(nir, inputs, binary, info, KRAID_IDVS_NONE);
       }
-   } else if (nir->info.stage == MESA_SHADER_VERTEX && info->vs.idvs) {
-      /* On 5th Gen, IDVS is only in one binary */
-      if (arch >= 12)
-         bi_compile_variant(nir, inputs, binary, info, BI_IDVS_ALL);
-      else {
-         bi_compile_variant(nir, inputs, binary, info, BI_IDVS_POSITION);
-         bi_compile_variant(nir, inputs, binary, info, BI_IDVS_VARYING);
+
+      if (!compiled_with_kraid) {
+         binary->size = orig_binary_size;
+         *info = orig_info;
       }
-   } else {
-      bi_compile_variant(nir, inputs, binary, info, BI_IDVS_NONE);
+   }
+
+   if (!compiled_with_kraid) {
+      if (nir->info.stage == MESA_SHADER_VERTEX && info->vs.idvs) {
+         /* On 5th Gen, IDVS is only in one binary */
+         if (arch >= 12)
+            bi_compile_variant(nir, inputs, binary, info, BI_IDVS_ALL);
+         else {
+            bi_compile_variant(nir, inputs, binary, info, BI_IDVS_POSITION);
+            bi_compile_variant(nir, inputs, binary, info, BI_IDVS_VARYING);
+         }
+      } else {
+         bi_compile_variant(nir, inputs, binary, info, BI_IDVS_NONE);
+      }
    }
 
    /* Based on the provided info, dump the binary/-ies. */

@@ -32,7 +32,7 @@ enum kraid_idvs_mode {
    KRAID_IDVS_ALL = 3,
 };
 
-void kraid_compile_nir(nir_shader *nir,
+bool kraid_compile_nir(nir_shader *nir,
                        const struct pan_compile_inputs *inputs,
                        struct util_dynarray *binary,
                        struct pan_shader_info *info,

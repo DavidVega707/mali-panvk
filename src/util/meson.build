@@ -392,7 +392,7 @@ _libmesa_util = static_library(
 # hashed, and in practice it did in Freedreno and Intel drivers.
 # Forcing 2 flags below prevents it.
 idep_mesautil = declare_dependency(
-  sources : [shader_stats_h],
+  sources : [shader_stats_h, u_format_gen_h],
   link_with : _libmesa_util,
   compile_args : [ '-DXXH_FORCE_ALIGN_CHECK=0', '-DXXH_FORCE_MEMORY_ACCESS=0' ],
   include_directories : [inc_util],
