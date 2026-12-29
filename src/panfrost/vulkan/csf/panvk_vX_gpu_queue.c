@@ -1958,8 +1958,9 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
          /* Our geometry buffer comes 4k after the tiler heap, and we encode the
           * size in the lower 12 bits so the address can be copied directly
           * to the tiler descriptors. */
+         const uint32_t geom_buf_size = PAN_ARCH >= 14 ? (128 * 1024) : (64 * 1024);
          cs_ctx->render.geom_buf =
-            (cs_ctx->render.tiler_heap + 4096) | ((64 * 1024) >> 12);
+            (cs_ctx->render.tiler_heap + 4096) | (geom_buf_size >> 12);
 #ifdef HAVE_PAN_KMOD_KBASE
          subq->kbase.heap_desc = cs_ctx->render.tiler_heap;
 #endif
@@ -2012,7 +2013,7 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
       root_cs = (struct cs_buffer){
          .cpu = panvk_priv_mem_host_addr(queue->tiler_heap.desc) + 4096,
          .gpu = panvk_priv_mem_dev_addr(queue->tiler_heap.desc) + 4096,
-         .capacity = 64 * 1024 / sizeof(uint64_t),
+         .capacity = (PAN_ARCH >= 14 ? (128 * 1024) : (64 * 1024)) / sizeof(uint64_t),
       };
    }
    conf = (struct cs_builder_conf){
@@ -2642,7 +2643,7 @@ init_tiler(struct panvk_gpu_queue *queue)
     * so we can pass it through a single 64-bit register to the VERTEX_TILER
     * command streams. */
    struct panvk_pool_alloc_info alloc_info = {
-      .size = (64 * 1024) + 8192,
+      .size = (PAN_ARCH >= 14 ? (128 * 1024) : (64 * 1024)) + 8192,
       .alignment = 4096,
    };
 

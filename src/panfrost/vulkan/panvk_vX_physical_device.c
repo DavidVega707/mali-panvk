@@ -1595,7 +1595,7 @@ panvk_per_arch(get_physical_device_properties)(
 
    snprintf(properties->driverName, VK_MAX_DRIVER_NAME_SIZE, "panvk");
    snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
-            "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
+            "VegaVK v1.5-Mesa27 (PanVK " PACKAGE_VERSION " FL12_0/12_1)");
 
    if (instance->drirc.misc.enable_gs_xfb) {
       properties->maxGeometryShaderInvocations = 32;

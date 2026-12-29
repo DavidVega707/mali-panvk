@@ -212,6 +212,27 @@ vk_gralloc_to_drm_explicit_layout(
    return VK_SUCCESS;
 }
 
+static int
+zb_android_native_handle_dma_buf_fd(const struct native_handle *handle)
+{
+   assert(handle && handle->numFds > 0);
+   if (handle->numFds == 1 && handle->data[0] >= 0)
+      return handle->data[0];
+   int fd = -1;
+   off_t best = 0;
+   for (int i = 0; i < handle->numFds; i++) {
+      if (handle->data[i] < 0)
+         continue;
+      const off_t sz = lseek(handle->data[i], 0, SEEK_END);
+      lseek(handle->data[i], 0, SEEK_SET);
+      if (sz > best) {
+         best = sz;
+         fd = handle->data[i];
+      }
+   }
+   return fd >= 0 ? fd : handle->data[0];
+}
+
 VkResult
 vk_android_import_anb_memory(struct vk_device *device,
                              struct vk_image *image,
@@ -220,7 +241,7 @@ vk_android_import_anb_memory(struct vk_device *device,
 {
    assert(anb && anb->handle && anb->handle->numFds > 0);
 
-   int dma_buf_fd = anb->handle->data[0];
+   int dma_buf_fd = zb_android_native_handle_dma_buf_fd(anb->handle);
 
    /* Query image memory requirements for size and supported memory types */
    VkMemoryRequirements mem_reqs;
