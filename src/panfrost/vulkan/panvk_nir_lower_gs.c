@@ -378,8 +378,10 @@ load_indirect_inputs(nir_builder *b, const struct panvk_gs_lower_options *opts, 
    nir_def *min_addr = load_param_u64(b, opts, offsetof(struct panvk_gs_push, index_min));
    nir_push_if(b, indexed);
    nir_def *min_val = nir_load_global(b, 1, 32, min_addr, .align_mul = 4);
+   nir_push_else(b, NULL);
+   nir_def *zero = nir_imm_int(b, 0);
    nir_pop_if(b, NULL);
-   in.bias = nir_if_phi(b, min_val, nir_imm_int(b, 0));
+   in.bias = nir_if_phi(b, min_val, zero);
 
    /* Instance Size, a "padded" count: (2 * odd + 1) << shift, shift in bits 0-4. */
    nir_def *dcd = load_param_u64(b, opts, offsetof(struct panvk_gs_push, vertex_dcd));
@@ -406,8 +408,10 @@ load_direct_bias(nir_builder *b, const struct panvk_gs_lower_options *opts, nir_
    nir_def *min_addr = load_param_u64(b, opts, offsetof(struct panvk_gs_push, index_min));
    nir_push_if(b, nir_iand(b, nir_ine_imm(b, min_addr, 0), nir_ine_imm(b, index_size, 0)));
    nir_def *v = nir_load_global(b, 1, 32, min_addr, .align_mul = 4);
+   nir_push_else(b, NULL);
+   nir_def *zero = nir_imm_int(b, 0);
    nir_pop_if(b, NULL);
-   return nir_if_phi(b, v, nir_imm_int(b, 0));
+   return nir_if_phi(b, v, zero);
 }
 
 /*
@@ -565,8 +569,10 @@ lower_per_vertex_input(nir_builder *b, nir_intrinsic_instr *intr,
     * offset is PANVK_GS_SLOT_UNUSED and the buffer may not even exist. */
    nir_push_if(b, nir_ine_imm(b, offset, PANVK_GS_SLOT_UNUSED));
    nir_def *val = load_components(b, base, byte, intr->def.num_components, intr->def.bit_size);
+   nir_push_else(b, NULL);
+   nir_def *zero = nir_imm_zero(b, intr->def.num_components, intr->def.bit_size);
    nir_pop_if(b, NULL);
-   return nir_if_phi(b, val, nir_imm_zero(b, intr->def.num_components, intr->def.bit_size));
+   return nir_if_phi(b, val, zero);
 }
 
 /* Output vertex slot counter of stream s, the address of entry `entry` of stream s's index list
@@ -726,7 +732,7 @@ lower_emit_vertex(nir_builder *b, nir_intrinsic_instr *intr, struct lower_gs_sta
 
       /* Points: nir_lower_gs_intrinsics removes EndPrimitive outright, since every vertex is a
        * complete point, so the point is recorded here -- its index is its own slot. */
-      if (opts->output_verts_per_prim == 1) {
+      if (opts->output_verts_per_prim == 1 && !opts->linear_tes) {
          nir_def *addr = nir_iadd(b, st->out_index,
                                   nir_u2u64(b, nir_imul_imm(b, nir_iadd(b, st->out_idx_base,
                                                                         counter), 4)));
@@ -1114,7 +1120,12 @@ panvk_nir_lower_gs(struct nir_shader *nir, const struct panvk_gs_lower_options *
    st.instance = nir_udiv(&b, prim_global, ppi);
    st.prim_id = nir_isub(&b, prim_global, nir_imul(&b, st.instance, ppi));
 
-   emit_degenerate_fill(&b, &st);
+   /* panvk_nir_tes_to_gs appends one unconditional EmitVertex. The
+    * indirect draw and any following GS consume only the live prefix.
+    * There are no holes to initialize or identity indices to produce.
+    */
+   if (!opts->linear_tes)
+      emit_degenerate_fill(&b, &st);
 
    /* Invocation 0 tells the tiler how many indices there really are (stored minus one). No
     * primitive at all still leaves one degenerate one to draw. */

@@ -28,7 +28,11 @@
 extern const struct vk_device_shader_ops panvk_per_arch(device_shader_ops);
 
 #define MAX_RTS 8
+#if PAN_ARCH >= 12
+#define MAX_VS_ATTRIBS 32
+#else
 #define MAX_VS_ATTRIBS 16
+#endif
 
 #if PAN_ARCH < 9
 
@@ -437,10 +441,15 @@ struct panvk_shader_variant {
 
       struct {
          struct pan_earlyzs_lut earlyzs_lut;
+         struct pan_earlyzs_lut earlyzs_no_discard_lut;
          uint32_t input_attachment_read;
          uint32_t tile_image_color_read;
          bool tile_image_z_read;
          bool tile_image_s_read;
+         bool app_can_discard;
+         bool lowered_clip_cull;
+         bool lowered_vp_scissor;
+         bool lowered_depth_bounds;
       } fs;
    };
 

@@ -12,6 +12,10 @@
  */
 
 #include <stdint.h>
+#include "util/u_debug.h"
+#if DETECT_OS_ANDROID && PAN_ARCH >= 10
+#include <android/log.h>
+#endif
 #include "genxml/gen_macros.h"
 
 #include "drm-uapi/panthor_drm.h"
@@ -1843,17 +1847,143 @@ vega_rt_eligible(const struct panvk_rendering_state *r, unsigned i)
            a->iview->format == PIPE_FORMAT_R8G8B8A8_UNORM);
 }
 
+/* A LOAD followed by STORE to the same image needs no writeback when
+ * no draw touched the target. Keep tile offsets, preload, CRC policy and
+ * incremental-render descriptors unchanged. Limit to ordinary v12 MRT passes
+ * and never disable the single hardware CRC-selected RT.
+ */
+static uint8_t
+vega_unchanged_rts(struct panvk_cmd_buffer *cmdbuf, int *out_crc_rt)
+{
+   const struct panvk_rendering_state *r = &cmdbuf->state.gfx.render;
+   struct pan_fb_crc_rt_info crc_info = { .rt = -1 };
+   const bool has_crc = render_get_crc_info(cmdbuf, &crc_info);
+   if (out_crc_rt)
+      *out_crc_rt = has_crc ? crc_info.rt : -1;
+
+   if (PAN_ARCH < 10 || r->fb.layout.rt_count < 2 ||
+       r->fb.layout.rt_count > PAN_MAX_RTS ||
+       r->fb.layout.sample_count != 1 || r->layer_count != 1 ||
+       r->view_mask ||
+       (r->flags & (VK_RENDERING_SUSPENDING_BIT |
+                    VK_RENDERING_RESUMING_BIT |
+                    VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) ||
+       r->rt_alias_mask ||
+       cmdbuf->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       !to_panvk_physical_device(cmdbuf->vk.base.device->physical)->vega_rt_fix)
+      return 0;
+
+   uint8_t skip = 0;
+   const uint8_t candidates =
+      BITFIELD_MASK(r->fb.layout.rt_count) &
+      ~(r->rt_written_mask | r->rt_unsafe_mask);
+   u_foreach_bit(i, candidates) {
+      if (has_crc && (int)i == crc_info.rt)
+         continue;
+      const struct pan_fb_store_target *st = &r->fb.store.rts[i];
+      const struct pan_fb_load_target *ld = &r->fb.load.rts[i];
+      if (st->store && st->iview && st->iview == ld->iview &&
+          !st->always && !ld->always &&
+          st->msaa == PAN_FB_MSAA_COPY_ALL && ld->msaa == PAN_FB_MSAA_COPY_ALL &&
+          ld->in_bounds_load == PAN_FB_LOAD_IMAGE &&
+          ld->border_load == PAN_FB_LOAD_IMAGE &&
+          !r->fb.resolve.rts[i].iview &&
+          !r->color_attachments.resolve[i].dst_iview &&
+          r->fb.layout.rt_formats[i] != PIPE_FORMAT_NONE &&
+          !pan_format_is_yuv(r->fb.layout.rt_formats[i]))
+         skip |= BITFIELD_BIT(i);
+   }
+   return skip;
+}
+
+#if PAN_ARCH >= 10
+/* Recording-time counters, per thread. A reused command buffer is counted
+ * once, not once per submit. These are not physical memory transactions.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(vega_mrt_stats, "VEGAVK_MRT_STATS", false)
+DEBUG_GET_ONCE_BOOL_OPTION(vega_mrt_fpk, "PANVK_MRT_FPK", true)
+
+struct vega_mrt_stats {
+   unsigned passes, loads, stores, untouched, skipped, affected, alias, unsafe;
+   unsigned draws, partial, oq, discard, app_discard, inj_discard, sidefx, depth_export, dest_read;
+   unsigned dcd, kill[4], update_late, fpk, fpk_gained, killable;
+   unsigned fpk_fail[7], no_can_fpk[4];
+   unsigned written[8], saved[8];
+};
+
+static _Thread_local struct vega_mrt_stats mrt_stats;
+
 static void
-patch_aliased_rt_stores(struct panvk_cmd_buffer *cmdbuf)
+vega_record_mrt(const struct panvk_rendering_state *r, unsigned skip, int crc_rt)
+{
+   struct vega_mrt_stats *s = &mrt_stats;
+   const struct pan_fb_layout *fb = &r->fb.layout;
+   const unsigned n = MIN2(fb->rt_count, 8u);
+   s->passes++;
+   s->alias += !!r->rt_alias_mask;
+   s->unsafe += r->rt_unsafe_mask == UINT8_MAX;
+   s->affected += !!skip;
+   s->skipped += util_bitcount(skip);
+   for (unsigned i = 0; i < n; i++) {
+      bool written = r->rt_written_mask & BITFIELD_BIT(i);
+      bool store = r->fb.store.rts[i].store;
+      s->loads += r->fb.load.rts[i].in_bounds_load == PAN_FB_LOAD_IMAGE;
+      s->stores += store;
+      s->untouched += store && !written;
+      s->written[i] += written;
+      s->saved[i] += !!(skip & BITFIELD_BIT(i));
+   }
+
+   /* Cumulative totals. Dimensions and masks describe the last pass. */
+   if (s->passes != 1 && (s->passes & 31))
+      return;
+
+   const struct pan_fb_bbox a = fb->render_area_px;
+   const struct pan_fb_bbox t = fb->tiling_area_px;
+   mesa_logi("VegaMRT v145 passes=%u rtCnt=%u crcRT=%d flags=%x load=%u store=%u "
+             "untouched=%u skip=%u affected=%u alias=%u unsafe=%u "
+             "writtenRT=%u,%u,%u,%u,%u,%u,%u,%u skipRT=%u,%u,%u,%u,%u,%u,%u,%u "
+             "draw=%u partial=%u oq=%u discard=%u appDisc=%u injDisc=%u global=%u zsExport=%u dstRead=%u "
+             "dcd=%u killFSWL=%u,%u,%u,%u updateLate=%u fpk=%u fpkGained=%u killable=%u "
+             "fpkFail=%u,%u,%u,%u,%u,%u,%u noCanFpk=%u,%u,%u,%u "
+             "last fb=%ux%u render=%dx%d tiling=%dx%d tilePx=%u mask=%02x unsafe=%02x skipMask=%02x",
+             s->passes, fb->rt_count, crc_rt, r->flags, s->loads, s->stores,
+             s->untouched, s->skipped, s->affected, s->alias, s->unsafe,
+             s->written[0], s->written[1], s->written[2], s->written[3],
+             s->written[4], s->written[5], s->written[6], s->written[7],
+             s->saved[0], s->saved[1], s->saved[2], s->saved[3],
+             s->saved[4], s->saved[5], s->saved[6], s->saved[7],
+             s->draws, s->partial, s->oq, s->discard, s->app_discard, s->inj_discard, s->sidefx, s->depth_export,
+             s->dest_read, s->dcd, s->kill[0], s->kill[1], s->kill[2], s->kill[3], s->update_late, s->fpk,
+             s->fpk_gained, s->killable,
+             s->fpk_fail[0], s->fpk_fail[1], s->fpk_fail[2], s->fpk_fail[3],
+             s->fpk_fail[4], s->fpk_fail[5], s->fpk_fail[6],
+             s->no_can_fpk[0], s->no_can_fpk[1], s->no_can_fpk[2], s->no_can_fpk[3],
+             fb->width_px, fb->height_px, a.max_x - a.min_x + 1, a.max_y - a.min_y + 1,
+             t.max_x - t.min_x + 1, t.max_y - t.min_y + 1, fb->tile_size_px,
+             r->rt_written_mask, r->rt_unsafe_mask, skip);
+}
+#endif
+
+static void
+patch_rt_stores(struct panvk_cmd_buffer *cmdbuf)
 {
    struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
-   if (!render->rt_alias_mask || !render->fbds.cpu)
+   if (!render->fbds.cpu)
       return;
 
    const struct pan_fb_layout *fb = &render->fb.layout;
    const struct pan_fb_store *store = &render->fb.store;
    const uint8_t written = render->rt_written_mask;
-   uint8_t disable_mask = 0;
+   int crc_rt = -1;
+   uint8_t disable_mask = vega_unchanged_rts(cmdbuf, &crc_rt);
+#if PAN_ARCH >= 10
+   if (fb->rt_count >= 2 && debug_get_option_vega_mrt_stats())
+      vega_record_mrt(render, disable_mask, crc_rt);
+#endif
+   if (!render->rt_alias_mask && !disable_mask)
+      return;
+
    uint8_t visited = 0;
    for (unsigned i = 0; i < fb->rt_count; i++) {
       if (!(render->rt_alias_mask & BITFIELD_BIT(i)) ||
@@ -1909,7 +2039,9 @@ patch_aliased_rt_stores(struct panvk_cmd_buffer *cmdbuf)
    const uint32_t fbds_stride =
       ALIGN_POT(enabled_layer_count * fbd_sz, fbds_alignment);
 
-   for (unsigned b_idx = 0; b_idx < 1 + PANVK_IR_PASS_COUNT; b_idx++) {
+   /* Only aliased stores have contiguous incremental descriptors. */
+   const unsigned count = render->rt_alias_mask ? 1 + PANVK_IR_PASS_COUNT : 1;
+   for (unsigned b_idx = 0; b_idx < count; b_idx++) {
       uint8_t *base = (uint8_t *)render->fbds.cpu + fbds_stride * b_idx;
 
       for (uint32_t layer = 0; layer < enabled_layer_count; layer++) {
@@ -2916,11 +3048,16 @@ struct panvk_dcd_flags {
    struct pan_earlyzs_state earlyzs;
    uint8_t rt_written;
    uint8_t rt_read;
+#if PAN_ARCH >= 10
+   bool fpk, fpk_gained, killable;
+   uint8_t fpk_fail_mask, no_can_fpk_mask;
+#endif
 };
 
 static void
 build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
                 const struct panvk_shader_variant *fs,
+                uint8_t fpk_needed_rts,
                 struct panvk_dcd_flags *out)
 {
    memset(out, 0, sizeof(*out));
@@ -2939,12 +3076,26 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
    uint8_t rt_mask = cmdbuf->state.gfx.render.bound_attachments &
                      MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS;
 
+   bool effective_discard = fs ? fs->info.fs.can_discard : false;
+#if PAN_ARCH >= 10
+   if (fs) {
+      const struct panvk_shader_variant *vs = get_vs(cmdbuf);
+      const bool injected_active =
+         (fs->fs.lowered_clip_cull &&
+          (cmdbuf->state.gfx.gs.rast || !vs ||
+           vs->gs.vs_clip_count || vs->gs.vs_cull_count)) ||
+         (fs->fs.lowered_vp_scissor &&
+          ((vs && vs->gs.writes_viewport) || dyns->vp.viewport_count > 1)) ||
+         (fs->fs.lowered_depth_bounds && depth_bounds);
+      effective_discard = fs->fs.app_can_discard || injected_active;
+   }
+#endif
    if (fs) {
       out->rt_written =
          color_attachment_written_mask(fs, &dyns->cal, &dyns->cb);
       out->rt_read = color_attachment_read_mask(fs, &dyns->ial, rt_mask);
       shader_modifies_coverage = fs->info.fs.writes_coverage ||
-                                 fs->info.fs.can_discard || alpha_to_coverage ||
+                                 effective_discard || alpha_to_coverage ||
                                  depth_bounds;
    }
 
@@ -2983,13 +3134,50 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
             cmdbuf->vk.dynamic_graphics_state.rasterization_order_access &
             VK_IMAGE_ASPECT_COLOR_BIT;
 
+         const uint8_t fpk_mask =
+            PAN_ARCH >= 10 ? fpk_needed_rts : rt_mask;
+         bool can_fpk = fs->info.fs.can_fpk;
+#if PAN_ARCH >= 10
+         uint32_t effective_outputs_read = fs->info.fs.outputs_read;
+         if (fs->fs.lowered_depth_bounds && !depth_bounds &&
+             !z_attachment_read(fs, &dyns->ial) && !fs->fs.tile_image_z_read)
+            effective_outputs_read &= ~BITFIELD_BIT(FRAG_RESULT_DEPTH);
+         can_fpk |= !effective_discard && !fs->info.fs.writes_depth &&
+                    !fs->info.fs.writes_stencil &&
+                    !fs->info.fs.writes_coverage && !effective_outputs_read;
+#endif
          cfg.allow_forward_pixel_to_kill =
-            fs->info.fs.can_fpk && !(rt_mask & ~out->rt_written) &&
+            can_fpk && !(fpk_mask & ~out->rt_written) &&
             !(out->rt_read & out->rt_written) && !alpha_to_coverage &&
             !cmdbuf->state.gfx.cb.info.any_dest_read && !roa_color &&
             !depth_bounds;
 
          cfg.allow_forward_pixel_to_be_killed = !fs->info.writes_global;
+#if PAN_ARCH >= 10
+         out->fpk = cfg.allow_forward_pixel_to_kill;
+         out->fpk_gained = cfg.allow_forward_pixel_to_kill &&
+                           !!(rt_mask & ~out->rt_written);
+         out->killable = cfg.allow_forward_pixel_to_be_killed;
+         if (!cfg.allow_forward_pixel_to_kill) {
+            uint8_t ff = 0;
+            if (!can_fpk) ff |= BITFIELD_BIT(0);
+            if (fpk_mask & ~out->rt_written) ff |= BITFIELD_BIT(1);
+            if (out->rt_read & out->rt_written) ff |= BITFIELD_BIT(2);
+            if (alpha_to_coverage) ff |= BITFIELD_BIT(3);
+            if (cmdbuf->state.gfx.cb.info.any_dest_read) ff |= BITFIELD_BIT(4);
+            if (roa_color) ff |= BITFIELD_BIT(5);
+            if (depth_bounds) ff |= BITFIELD_BIT(6);
+            out->fpk_fail_mask = ff;
+            if (!can_fpk) {
+               uint8_t nf = 0;
+               if (effective_discard) nf |= BITFIELD_BIT(0);
+               if (fs->info.fs.writes_depth || fs->info.fs.writes_stencil) nf |= BITFIELD_BIT(1);
+               if (fs->info.fs.writes_coverage) nf |= BITFIELD_BIT(2);
+               if (effective_outputs_read) nf |= BITFIELD_BIT(3);
+               out->no_can_fpk_mask = nf;
+            }
+         }
+#endif
 
          bool writes_zs = writes_z || writes_s;
          bool zs_always_passes = ds_test_always_passes(cmdbuf);
@@ -3003,8 +3191,15 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
          if (roa_zs)
             zs_read = PAN_EARLYZS_ZS_TILEBUF_READ_NO_OPT;
 
+         const struct pan_earlyzs_lut ez_lut =
+#if PAN_ARCH >= 10
+            effective_discard ? fs->fs.earlyzs_lut
+                              : fs->fs.earlyzs_no_discard_lut;
+#else
+            fs->fs.earlyzs_lut;
+#endif
          out->earlyzs =
-            pan_earlyzs_get(fs->fs.earlyzs_lut, writes_zs || oq,
+            pan_earlyzs_get(ez_lut, writes_zs || oq,
                             alpha_to_coverage, zs_always_passes, zs_read);
          if (depth_bounds) {
             out->earlyzs.kill = MALI_PIXEL_KILL_FORCE_LATE;
@@ -3151,10 +3346,49 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
    /* Track on every draw, even when all DCD words are cached. */
    struct panvk_rendering_state *r = &cmdbuf->state.gfx.render;
-   if (PAN_ARCH == 12 && fs && r->fb.layout.rt_count > 1) {
+   const uint8_t bound_rt_mask =
+      r->bound_attachments & MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS;
+   uint8_t fpk_needed_rts = bound_rt_mask;
+#if PAN_ARCH >= 10
+   if (debug_get_option_vega_mrt_fpk() &&
+       cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+       !inherits_render_ctx(cmdbuf) &&
+       !(r->flags & (VK_RENDERING_RESUMING_BIT |
+                     VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) &&
+       r->rt_unsafe_mask != UINT8_MAX) {
+      /* Pre-frame preload finishes before primitive rasterization per tile.
+       * Within this render pass, an older in-flight fragment can only write
+       * RTs touched by earlier draws (r->rt_written_mask captured before
+       * this draw). Overlapping fragments inside draw #1 write identical RTs.
+       */
+      fpk_needed_rts = r->rt_written_mask & bound_rt_mask;
+   }
+#endif
+   if (PAN_ARCH >= 10 && fs && r->fb.layout.rt_count > 1) {
       const struct vk_dynamic_graphics_state *ds = &cmdbuf->vk.dynamic_graphics_state;
       const uint8_t mask = color_attachment_written_mask(fs, &ds->cal, &ds->cb);
       r->rt_written_mask |= mask;
+#if PAN_ARCH >= 10
+      if (r->fb.layout.rt_count >= 2 && debug_get_option_vega_mrt_stats()) {
+         mrt_stats.draws++;
+         mrt_stats.partial += (bound_rt_mask & ~mask) != 0;
+         mrt_stats.oq += cmdbuf->state.gfx.occlusion_query.mode != MALI_OCCLUSION_MODE_DISABLED;
+         const struct panvk_shader_variant *vs_st = get_vs(cmdbuf);
+         const bool inj_act =
+            (fs->fs.lowered_clip_cull &&
+             (cmdbuf->state.gfx.gs.rast || !vs_st ||
+              vs_st->gs.vs_clip_count || vs_st->gs.vs_cull_count)) ||
+            (fs->fs.lowered_vp_scissor &&
+             ((vs_st && vs_st->gs.writes_viewport) || ds->vp.viewport_count > 1)) ||
+            (fs->fs.lowered_depth_bounds && depth_bounds_active(cmdbuf));
+         mrt_stats.discard += fs->fs.app_can_discard || inj_act;
+         mrt_stats.app_discard += fs->fs.app_can_discard;
+         mrt_stats.inj_discard += inj_act;
+         mrt_stats.sidefx += fs->info.writes_global;
+         mrt_stats.depth_export += fs->info.fs.writes_depth || fs->info.fs.writes_stencil;
+         mrt_stats.dest_read += cmdbuf->state.gfx.cb.info.any_dest_read;
+      }
+#endif
       r->rt_unsafe_mask |= color_attachment_read_mask(fs, &ds->ial, r->bound_attachments);
       u_foreach_bit(i, mask) {
          if (ds->cb.attachments[i].write_mask != 0xf || ds->cb.logic_op_enable)
@@ -3209,6 +3443,11 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
       fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, RENDER_STATE) ||
       gfx_state_dirty(cmdbuf, IDVS) ||
       gfx_state_dirty(cmdbuf, OQ) || dcd2_dirty;
+#if PAN_ARCH >= 10
+   dcd0_dirty |= (fpk_needed_rts != r->fpk_emitted_mask) ||
+                 gfx_state_dirty(cmdbuf, VS) ||
+                 dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORT_COUNT);
+#endif
    bool dcd1_dirty = dyn_gfx_state_dirty(cmdbuf, MS_RASTERIZATION_SAMPLES) ||
                      dyn_gfx_state_dirty(cmdbuf, MS_SAMPLE_MASK) ||
                      /* line mode needs primitive topology */
@@ -3226,10 +3465,28 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
       return;
 
    struct panvk_dcd_flags dcd_flags;
-   build_dcd_flags(cmdbuf, fs, &dcd_flags);
+   build_dcd_flags(cmdbuf, fs, fpk_needed_rts, &dcd_flags);
    *earlyzs = dcd_flags.earlyzs;
 
    if (dcd0_dirty) {
+#if PAN_ARCH >= 10
+      r->fpk_emitted_mask = fpk_needed_rts;
+      /* Count emitted DCD0 state, not cached draws or actual killed pixels. */
+      if (fs && r->fb.layout.rt_count >= 2 && debug_get_option_vega_mrt_stats()) {
+         mrt_stats.dcd++;
+         mrt_stats.kill[earlyzs->kill]++;
+         mrt_stats.update_late += earlyzs->update == MALI_PIXEL_KILL_FORCE_LATE;
+         mrt_stats.fpk += dcd_flags.fpk;
+         mrt_stats.fpk_gained += dcd_flags.fpk_gained;
+         mrt_stats.killable += dcd_flags.killable;
+         if (!dcd_flags.fpk) {
+            u_foreach_bit(k, dcd_flags.fpk_fail_mask)
+               mrt_stats.fpk_fail[k]++;
+            u_foreach_bit(k, dcd_flags.no_can_fpk_mask)
+               mrt_stats.no_can_fpk[k]++;
+         }
+      }
+#endif
       cs_update_vt_ctx(b)
          cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD0),
                       dcd_flags.flags_0.opaque[0]);
@@ -5231,20 +5488,24 @@ tess_draw_one(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *dra
       emit_xfb_jobs(cmdbuf, cap_stage, gs ? gs_idx.gpu : tes_idx.gpu, gs ? 0 : tess_vpp);
    vt_save_regs(b, saved.gpu, true);
 
-   /* The rasterization pass. The tess eval shader leaves one vertex per tessellator index in
-    * index order, and the identity index buffer it writes draws the tessellator's own
-    * primitives; without a GS, draw indirectly using the exact tessellated index count. */
+   /* Both tess.cl paths write {count, 1, 0, 0, 0}. Its first four
+    * words are also a VkDrawIndirectCommand. TES already emits vertices
+    * in index order. Keep the index allocation for cached older shaders
+    * which still write it, and the indexed path for GS and XFB.
+    */
+   const bool linear = PAN_ARCH >= 10 && !gs && !tes->gs.xfb_dwords;
    cmdbuf->state.gfx.sysvals.gs_io.pos = gs ? gs_pos.gpu : tes_pos.gpu;
    cmdbuf->state.gfx.sysvals.gs_io.general = gs ? gs_gen.gpu : tes_gen.gpu;
    const struct panvk_draw_info rast_draw = {
-      .index.buffer_dev_addr = gs ? gs_idx.gpu : tes_idx.gpu,
-      .index.buffer_size = n_idx * 4,
-      .index.index_size = 4,
+      .index.buffer_dev_addr = linear ? 0 : (gs ? gs_idx.gpu : tes_idx.gpu),
+      .index.buffer_size = linear ? 0 : n_idx * 4,
+      .index.index_size = linear ? 0 : 4,
       .vertex.count = n_idx,
       .instance.count = 1,
       .indirect.buffer_dev_addr = gs ? 0 : blob.gpu + draws_off,
       .indirect.draw_count = gs ? 0 : 1,
-      .indirect.stride = gs ? 0 : sizeof(VkDrawIndexedIndirectCommand),
+      .indirect.stride = gs ? 0 : (linear ? sizeof(VkDrawIndirectCommand)
+                                         : sizeof(VkDrawIndexedIndirectCommand)),
       .prim = vpp == 3 ? MESA_PRIM_TRIANGLES : vpp == 2 ? MESA_PRIM_LINES : MESA_PRIM_POINTS,
    };
 
@@ -5951,6 +6212,7 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       state->render.rt_unsafe_mask = 0;
       state->render.rt_written_mask = 0;
       state->render.rt_alias_mask = 0;
+      state->render.fpk_emitted_mask = UINT8_MAX;
    }
 
    panvk_per_arch(panvk_instr_begin_work)(PANVK_SUBQUEUE_VERTEX_TILER, cmdbuf,
@@ -6886,7 +7148,7 @@ flush_render_ctx(struct panvk_cmd_buffer *cmdbuf)
    }
 
    if (cmdbuf->state.gfx.render.fbds.gpu || inherits_render_ctx(cmdbuf)) {
-      patch_aliased_rt_stores(cmdbuf);
+      patch_rt_stores(cmdbuf);
       flush_tiling(cmdbuf);
       issue_fragment_jobs(cmdbuf);
 
@@ -6897,6 +7159,7 @@ flush_render_ctx(struct panvk_cmd_buffer *cmdbuf)
           sizeof(cmdbuf->state.gfx.render.fbds));
    cmdbuf->state.gfx.render.rt_written_mask = 0;
    cmdbuf->state.gfx.render.rt_alias_mask = 0;
+   cmdbuf->state.gfx.render.fpk_emitted_mask = UINT8_MAX;
    memset(&cmdbuf->state.gfx.render.oq, 0, sizeof(cmdbuf->state.gfx.render.oq));
    cmdbuf->state.gfx.render.tiler = 0;
 
@@ -6973,11 +7236,12 @@ panvk_per_arch(CmdEndRendering2KHR)(
             return;
       }
 
-      patch_aliased_rt_stores(cmdbuf);
+      patch_rt_stores(cmdbuf);
       memset(&cmdbuf->state.gfx.render.fbds, 0,
              sizeof(cmdbuf->state.gfx.render.fbds));
       cmdbuf->state.gfx.render.rt_written_mask = 0;
       cmdbuf->state.gfx.render.rt_alias_mask = 0;
+      cmdbuf->state.gfx.render.fpk_emitted_mask = UINT8_MAX;
       memset(&cmdbuf->state.gfx.render.oq, 0,
              sizeof(cmdbuf->state.gfx.render.oq));
       cmdbuf->state.gfx.render.tiler = 0;
@@ -7098,7 +7362,14 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
 
    prepare_fs(cmdbuf, fs);
 
-   build_dcd_flags(cmdbuf, fs, &dcd_flags);
+   /* Meta rectangles bypass prepare_dcd(), including attachment clears. */
+   if (PAN_ARCH >= 10 && cmdbuf->state.gfx.render.fb.layout.rt_count > 1)
+      cmdbuf->state.gfx.render.rt_unsafe_mask = UINT8_MAX;
+
+   build_dcd_flags(cmdbuf, fs,
+                   cmdbuf->state.gfx.render.bound_attachments &
+                      MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS,
+                   &dcd_flags);
 
    if (fixed_func_depth_write) {
       rs.depth_clamp_enable = true;

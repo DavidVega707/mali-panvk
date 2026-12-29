@@ -162,11 +162,20 @@ bi_depend_on_writers(struct bi_scoreboard_state *st, uint64_t regmask)
    return slots;
 }
 
+static bool
+va_reorderable_global(const bi_context *ctx, const bi_instr *I)
+{
+   return ctx->arch >= 10 &&
+          bi_get_opcode_props(I)->message == BIFROST_MESSAGE_LOAD &&
+          I->seg == BI_SEG_NONE && I->reorderable_load;
+}
+
 /* Sets the dependencies for a given clause, updating the model */
 
 static void
 bi_set_dependencies(const bi_context *ctx, bi_instr *I,
-                    struct bi_scoreboard_state *st, bool *tls_reads_only)
+                    struct bi_scoreboard_state *st, bool *reads_only,
+                    int *next_store)
 {
    /* Depend on writers to handle read-after-write and write-after-write
     * dependencies. Write-after-read dependencies are handled in the hardware
@@ -182,25 +191,38 @@ bi_set_dependencies(const bi_context *ctx, bi_instr *I,
          I->flow |= bi_pop_slot(st, slot);
    }
 
-   /* TLS is private to the invocation. Two reads cannot conflict, even
-    * at the same address. The first read drains all previous memory slots,
-    * so subsequent reads in this block can overlap. bi_push_instr still
-    * records every outstanding slot for the next store, atomic or barrier.
-    * Register hazards were handled independently above.
+   /* Start each group by draining prior memory operations. In addition
+    * to private TLS reads, v12 may overlap NIR-proven read-only loads.
+    * Keep tracking every slot for stores, atomics and barriers. Register
+    * hazards have already been handled independently.
     */
    if (bi_is_memory_access(I)) {
-      bool tls_read = ctx->arch >= 10 &&
-                      bi_get_opcode_props(I)->message == BIFROST_MESSAGE_LOAD &&
-                      I->seg == BI_SEG_TL;
+      bool read = ctx->arch >= 10 &&
+                  bi_get_opcode_props(I)->message == BIFROST_MESSAGE_LOAD &&
+                  (I->seg == BI_SEG_TL || va_reorderable_global(ctx, I));
 
-      if (!tls_read || !*tls_reads_only) {
+      /* Consecutive aligned TLS lines are disjoint and invocation-private.
+       * Only group fixed-base full lines. Any different memory operation
+       * drains the group; never reuse a pending slot within a group.
+       */
+      bool line = ctx->arch >= 10 && I->op == BI_OPCODE_STORE_I128 &&
+                  I->seg == BI_SEG_TL && I->byte_offset >= 0 &&
+                  I->byte_offset <= 0x7ff0 && !(I->byte_offset & 15) &&
+                  bi_is_value_equiv(I->src[1], bi_fau(BIR_FAU_TLS_PTR, false)) &&
+                  bi_is_value_equiv(I->src[2], bi_fau(BIR_FAU_TLS_PTR, true));
+      bool append = line && I->byte_offset == *next_store &&
+                    !(st->memory & BITFIELD_BIT(I->slot));
+      *next_store = line ? I->byte_offset + 16 : -1;
+
+      if (!append && (!read || !*reads_only)) {
          u_foreach_bit(slot, st->memory)
             I->flow |= bi_pop_slot(st, slot);
       }
 
-      *tls_reads_only = tls_read;
+      *reads_only = read;
    } else if (bi_is_scheduling_barrier(I)) {
-      *tls_reads_only = false;
+      *reads_only = false;
+      *next_store = -1;
    }
 
    /* We need to wait for all general slots before a barrier. The reason is
@@ -247,21 +269,24 @@ scoreboard_block_update(bi_context *ctx, bi_block *blk)
    struct bi_scoreboard_state state = blk->scoreboard_in;
 
    /* Incoming memory slots have unknown access types, even on backedges. */
-   bool tls_reads_only = false;
+   bool reads_only = false;
+   int next_store = -1;
 
    bi_foreach_instr_in_block(blk, I) {
       /* Drain grouped reads before leaving the block. Here the wait can
        * merge with the preceding instruction. At the beginning of a
-       * successor it might need a standalone NOP instead.
+       * successor it might need a standalone NOP instead. Avoid waiting
+       * directly on a global load just to merge a wait before a branch.
        */
-      if (tls_reads_only && I->op != BI_OPCODE_NOP &&
+      if (reads_only && I->op != BI_OPCODE_NOP &&
           I->link.next == &blk->instructions &&
-          bi_num_successors(blk) && util_bitcount(state.memory) > 1) {
+          bi_num_successors(blk) && util_bitcount(state.memory) > 1 &&
+          !va_reorderable_global(ctx, bi_prev_op(I))) {
          u_foreach_bit(slot, state.memory)
             I->flow |= bi_pop_slot(&state, slot);
       }
 
-      bi_set_dependencies(ctx, I, &state, &tls_reads_only);
+      bi_set_dependencies(ctx, I, &state, &reads_only, &next_store);
       bi_push_instr(&state, I);
    }
 
@@ -530,6 +555,85 @@ va_insert_flow_control_nops(bi_context *ctx)
       bi_flow(ctx, bi_before_block(start), VA_FLOW_DISCARD);
 }
 
+/* Do not move PC-relative calculations or instructions using implicit
+ * state. The only message we allow to move is a final texture request.
+ */
+static bool
+va_can_fill_gap(bi_instr *I)
+{
+   if (I->flow || I->nr_dests != 1 || I->dest[0].type != BI_INDEX_REGISTER ||
+       I->op == BI_OPCODE_NOP || I->op == BI_OPCODE_LD_GCLK_U64 ||
+       bi_is_branch(I) || bi_side_effects(I))
+      return false;
+
+   bi_foreach_src(I, s) {
+      if (bi_is_equiv(I->src[s], bi_fau(BIR_FAU_PROGRAM_COUNTER, false)))
+         return false;
+   }
+
+   return I->op == BI_OPCODE_TEX_SINGLE ||
+          (bi_get_opcode_props(I)->message == BIFROST_MESSAGE_LOAD &&
+           I->seg == BI_SEG_UBO && I->op != BI_OPCODE_LD_GCLK_U64) ||
+          (!bi_get_opcode_props(I)->message && !bi_instr_uses_helpers(I));
+}
+
+/* After RA, move independent work ahead of the first use or overwrite
+ * of a load result. No new registers, no changes to message order.
+ * Compute slots, dependencies and last-use markings on the new order.
+ */
+static void
+va_hide_latency(bi_block *block, bi_instr *msg)
+{
+   const uint64_t pending = bi_write_mask(msg);
+   uint64_t reads = 0, writes = 0;
+   bi_instr *first = NULL;
+   bi_instr *I = bi_next_op(msg);
+
+   bool msg_is_ubo = (bi_get_opcode_props(msg)->message == BIFROST_MESSAGE_LOAD &&
+                      msg->seg == BI_SEG_UBO);
+   unsigned moved = 0;
+   bool crossed_non_ubo_msg = false;
+   for (unsigned n = 0; n < 24 && &I->link != &block->instructions; ++n) {
+      if (!va_can_fill_gap(I))
+         break;
+
+      bool i_is_msg = bi_get_opcode_props(I)->message != BIFROST_MESSAGE_NONE;
+      bool i_is_ubo = (bi_get_opcode_props(I)->message == BIFROST_MESSAGE_LOAD &&
+                       I->seg == BI_SEG_UBO);
+      bi_instr *next = bi_next_op(I);
+      uint64_t r = bi_read_mask(I), w = bi_write_mask(I);
+      if (!first && ((r | w) & pending))
+         first = I;
+
+      /* A moved instruction crosses only the instructions left behind.
+       * Track their full physical register ranges for RAW, WAW and WAR.
+       * Only hoist a UBO load past other instructions when all crossed
+       * instructions are non-memory or UBO reads (never across stores/atomics).
+       */
+      if (first) {
+         bool can_move = !((r | w) & (pending | writes)) && !(w & reads);
+         if (i_is_msg && (!i_is_ubo || !msg_is_ubo || crossed_non_ubo_msg))
+            can_move = false;
+         if (can_move) {
+            bi_remove_instruction(I);
+            list_addtail(&I->link, &first->link);
+            if (++moved >= 8)
+               break;
+         } else {
+            reads |= r;
+            writes |= w;
+            if (i_is_msg && !i_is_ubo)
+               crossed_non_ubo_msg = true;
+         }
+      }
+
+      if (i_is_msg && !(i_is_ubo && msg_is_ubo))
+         break;
+
+      I = next;
+   }
+}
+
 /*
  * Assign slots to all asynchronous instructions. A few special instructions
  * require specific slots. For the rest, we assign slots in a round-robin
@@ -540,6 +644,20 @@ va_insert_flow_control_nops(bi_context *ctx)
 void
 va_assign_slots(bi_context *ctx)
 {
+   if (ctx->arch >= 10 && !(bifrost_debug & (BIFROST_DBG_NOSB |
+                                             BIFROST_DBG_NOSCHED |
+                                             BIFROST_DBG_NOOPT))) {
+      bi_foreach_block(ctx, block) {
+         bi_foreach_instr_in_block(block, I) {
+            if (I->op == BI_OPCODE_TEX_SINGLE ||
+                (bi_get_opcode_props(I)->message == BIFROST_MESSAGE_LOAD &&
+                 I->op != BI_OPCODE_LD_GCLK_U64 && I->nr_dests == 1 &&
+                 I->dest[0].type == BI_INDEX_REGISTER))
+               va_hide_latency(block, I);
+         }
+      }
+   }
+
    unsigned counter = 0;
 
    bi_foreach_instr_global(ctx, I) {

@@ -123,6 +123,7 @@ struct panvk_rendering_state {
    uint8_t rt_written_mask;
    uint8_t rt_alias_mask;
    uint8_t rt_unsafe_mask;
+   uint8_t fpk_emitted_mask;
 
    /* Blocks that can patch to flip the provoking vertex mode if we need to
     * emit FBDs/TDs before we know which mode the application is using */

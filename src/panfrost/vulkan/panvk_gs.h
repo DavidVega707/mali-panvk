@@ -177,6 +177,8 @@ struct panvk_gs_lower_options {
     * the data, so the dump shows whether in_pos arrived and whether the arithmetic is right. */
    bool echo;
    bool has_psiz;
+   /* CSF TES emits exactly one record per live invocation, in draw order. */
+   bool linear_tes;
 
    /* Where panvk_gs_push lives in the push-constant/FAU space. Added to every offsetof() so the
     * pass does not need to know panvk's per-arch sysval layout. */

@@ -593,6 +593,10 @@ vk_format_is_f16_export_safe(VkFormat vkfmt)
    case VK_FORMAT_R16_SFLOAT:
    case VK_FORMAT_R16G16_SFLOAT:
    case VK_FORMAT_R16G16B16A16_SFLOAT:
+#if PAN_ARCH >= 10
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+   case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+#endif
       return true;
    default:
       break;
@@ -685,9 +689,10 @@ vs_may_draw_polygon_mode(const struct vk_features *features,
 }
 
 static bool
-fs_may_depth_bounds(const struct vk_graphics_pipeline_state *state)
+fs_may_depth_bounds(const struct vk_features *features,
+                    const struct vk_graphics_pipeline_state *state)
 {
-   if (PAN_ARCH < 9)
+   if (PAN_ARCH < 9 || (features && !features->depthBounds))
       return false;
    if (!state || !state->ds)
       return true;
@@ -744,7 +749,7 @@ panvk_hash_state(struct vk_physical_device *device,
    _mesa_blake3_update(&blake3_ctx, &mediump_16bit, sizeof(mediump_16bit));
 
    if (PAN_ARCH >= 9 && (stages & VK_SHADER_STAGE_FRAGMENT_BIT)) {
-      const bool depth_bounds = fs_may_depth_bounds(state);
+      const bool depth_bounds = fs_may_depth_bounds(enabled_features, state);
       const bool multi_vp = fs_may_multi_viewport(enabled_features, state);
       _mesa_blake3_update(&blake3_ctx, &depth_bounds, sizeof(depth_bounds));
       _mesa_blake3_update(&blake3_ctx, &multi_vp, sizeof(multi_vp));
@@ -1933,6 +1938,12 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
 
    case MESA_SHADER_FRAGMENT:
       shader->fs.earlyzs_lut = pan_earlyzs_analyze(&shader->info, PAN_ARCH);
+      {
+         struct pan_shader_info no_disc = shader->info;
+         no_disc.fs.can_discard = false;
+         no_disc.fs.sidefx = no_disc.writes_global;
+         shader->fs.earlyzs_no_discard_lut = pan_earlyzs_analyze(&no_disc, PAN_ARCH);
+      }
       break;
 
    default:
@@ -2593,6 +2604,30 @@ nir_reads_instance_or_draw_id(const nir_shader *nir)
           BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_DRAW_ID);
 }
 
+static bool
+panvk_nir_has_discard(const nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+            switch (intrin->intrinsic) {
+            case nir_intrinsic_demote:
+            case nir_intrinsic_demote_if:
+            case nir_intrinsic_terminate:
+            case nir_intrinsic_terminate_if:
+               return true;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return false;
+}
+
 static VkResult
 panvk_compile_shader(struct panvk_device *dev,
                      struct vk_shader_compile_info *info,
@@ -2728,8 +2763,18 @@ panvk_compile_shader(struct panvk_device *dev,
          struct panvk_shader_variant *variant = &shader->variants[v];
          variant->gs.vs_clip_space = inputs.vs_keep_clip_space;
          /* v9+: the vertex shader of a geometry shader pipeline feeds no fragment shader. */
-         variant->gs.vs_clip_count = PAN_ARCH >= 9 && feeds_emulation ? 0 : clip_count;
-         variant->gs.vs_cull_count = PAN_ARCH >= 9 && feeds_emulation ? 0 : cull_count;
+         unsigned eff_clip = clip_count;
+         unsigned eff_cull = cull_count;
+         if (PAN_ARCH >= 10 &&
+             !(info->nir->info.outputs_written &
+               (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1)))
+            eff_clip = 0;
+         if (PAN_ARCH >= 10 &&
+             !(info->nir->info.outputs_written &
+               (VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1)))
+            eff_cull = 0;
+         variant->gs.vs_clip_count = PAN_ARCH >= 9 && feeds_emulation ? 0 : eff_clip;
+         variant->gs.vs_cull_count = PAN_ARCH >= 9 && feeds_emulation ? 0 : eff_cull;
          if (xfb_pt) {
             variant->gs.vs_xfb_size = nir_xfb_info_size(info->nir->xfb_info->output_count);
             memcpy(variant->gs.vs_xfb_info, info->nir->xfb_info, variant->gs.vs_xfb_size);
@@ -2779,7 +2824,7 @@ panvk_compile_shader(struct panvk_device *dev,
           */
          nir_foreach_shader_in_variable(var, nir) {
             assert(var->data.location >= VERT_ATTRIB_GENERIC0 &&
-                   var->data.location <= VERT_ATTRIB_GENERIC15);
+                   var->data.location < VERT_ATTRIB_GENERIC0 + MAX_VS_ATTRIBS);
             var->data.driver_location =
                var->data.location - VERT_ATTRIB_GENERIC0;
          }
@@ -2884,6 +2929,17 @@ panvk_compile_shader(struct panvk_device *dev,
                &variant->fs.tile_image_z_read,
                &variant->fs.tile_image_s_read);
 
+      if (PAN_ARCH >= 10 && nir->info.fs.uses_discard) {
+         for (unsigned iter = 0; iter < 4; iter++) {
+            bool progress = false;
+            NIR_PASS(progress, nir, nir_opt_constant_folding);
+            NIR_PASS(progress, nir, nir_opt_dead_cf);
+            if (!progress)
+               break;
+         }
+      }
+      variant->fs.app_can_discard = panvk_nir_has_discard(nir);
+
       /* Clip and cull distances, see panvk_nir_lower_clip_cull_fs. Unknown counts (a fragment
        * shader compiled on its own) test all 8 as clip distances, when the application may
        * use them at all. */
@@ -2893,16 +2949,19 @@ panvk_compile_shader(struct panvk_device *dev,
          prev_clip_count = may_clip ? 8 : 0;
          prev_cull_count = 0;
       }
-      NIR_PASS(_, nir, panvk_nir_lower_clip_cull_fs, prev_clip_count, prev_cull_count);
+      variant->fs.lowered_clip_cull = false;
+      NIR_PASS(variant->fs.lowered_clip_cull, nir, panvk_nir_lower_clip_cull_fs, prev_clip_count, prev_cull_count);
       NIR_PASS(_, nir, panvk_nir_lower_viewport_index_fs, prev_gs_viewport);
       const bool need_vp_scissor =
          prev_gs_viewport > 0 ||
          (prev_gs_viewport < 0 &&
           fs_may_multi_viewport(&dev->vk.enabled_features, state));
+      variant->fs.lowered_vp_scissor = false;
       if (need_vp_scissor)
-         NIR_PASS(_, nir, panvk_nir_lower_viewport_scissor_fs);
-      if (fs_may_depth_bounds(state))
-         NIR_PASS(_, nir, panvk_nir_lower_depth_bounds_fs);
+         NIR_PASS(variant->fs.lowered_vp_scissor, nir, panvk_nir_lower_viewport_scissor_fs);
+      variant->fs.lowered_depth_bounds = false;
+      if (fs_may_depth_bounds(&dev->vk.enabled_features, state))
+         NIR_PASS(variant->fs.lowered_depth_bounds, nir, panvk_nir_lower_depth_bounds_fs);
 
       /* Lower input intrinsics for fragment shaders early to get the max
        * number of varying loads, as this number is required during descriptor
@@ -3228,6 +3287,7 @@ panvk_compile_shader(struct panvk_device *dev,
 #endif
 
       const struct panvk_gs_lower_options tes_opts = {
+         .linear_tes = PAN_ARCH >= 10 && !xfb_dwords,
          .stream_mask = 1,
          .input_verts_per_prim = 1,
          .output_verts_per_prim = 1,
@@ -3558,6 +3618,12 @@ panvk_deserialize_shader_variant(struct vk_device *vk_dev,
 
    case MESA_SHADER_FRAGMENT:
       shader->fs.earlyzs_lut = pan_earlyzs_analyze(&shader->info, PAN_ARCH);
+      {
+         struct pan_shader_info no_disc = shader->info;
+         no_disc.fs.can_discard = false;
+         no_disc.fs.sidefx = no_disc.writes_global;
+         shader->fs.earlyzs_no_discard_lut = pan_earlyzs_analyze(&no_disc, PAN_ARCH);
+      }
       blob_copy_bytes(blob, &shader->fs.input_attachment_read,
                       sizeof(shader->fs.input_attachment_read));
       blob_copy_bytes(blob, &shader->fs.tile_image_color_read,
@@ -3566,6 +3632,14 @@ panvk_deserialize_shader_variant(struct vk_device *vk_dev,
                       sizeof(shader->fs.tile_image_z_read));
       blob_copy_bytes(blob, &shader->fs.tile_image_s_read,
                       sizeof(shader->fs.tile_image_s_read));
+      blob_copy_bytes(blob, &shader->fs.app_can_discard,
+                      sizeof(shader->fs.app_can_discard));
+      blob_copy_bytes(blob, &shader->fs.lowered_clip_cull,
+                      sizeof(shader->fs.lowered_clip_cull));
+      blob_copy_bytes(blob, &shader->fs.lowered_vp_scissor,
+                      sizeof(shader->fs.lowered_vp_scissor));
+      blob_copy_bytes(blob, &shader->fs.lowered_depth_bounds,
+                      sizeof(shader->fs.lowered_depth_bounds));
       break;
 
    default:
@@ -3737,6 +3811,14 @@ panvk_shader_serialize_variant(struct vk_device *vk_dev,
                        sizeof(shader->fs.tile_image_z_read));
       blob_write_bytes(blob, &shader->fs.tile_image_s_read,
                        sizeof(shader->fs.tile_image_s_read));
+      blob_write_bytes(blob, &shader->fs.app_can_discard,
+                       sizeof(shader->fs.app_can_discard));
+      blob_write_bytes(blob, &shader->fs.lowered_clip_cull,
+                       sizeof(shader->fs.lowered_clip_cull));
+      blob_write_bytes(blob, &shader->fs.lowered_vp_scissor,
+                       sizeof(shader->fs.lowered_vp_scissor));
+      blob_write_bytes(blob, &shader->fs.lowered_depth_bounds,
+                       sizeof(shader->fs.lowered_depth_bounds));
       break;
 
    default:

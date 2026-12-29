@@ -853,6 +853,15 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
    if (result != VK_SUCCESS)
       goto err_free_draw_ctx;
    panvk_bc_emu_device_init(device);
+#if PAN_ARCH >= 10
+   if (debug_get_bool_option("VEGAVK_MRT_STATS", false)) {
+      mesa_logi("VegaVK dev features: depthBounds=%u clip=%u cull=%u multiVp=%u",
+                device->vk.enabled_features.depthBounds,
+                device->vk.enabled_features.shaderClipDistance,
+                device->vk.enabled_features.shaderCullDistance,
+                device->vk.enabled_features.multiViewport);
+   }
+#endif
 
 #if PAN_ARCH < 9
    /* Always, not only with nullDescriptor: a few KB, and an application that binds null without

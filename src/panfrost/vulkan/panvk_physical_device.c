@@ -653,7 +653,7 @@ panvk_physical_device_init(struct panvk_physical_device *device,
    panvk_arch_dispatch(arch, get_physical_device_features, instance,
                        device, &supported_features);
 
-   mesa_logi("VegaVK v1.4.1 arch=%u rt_fix=%u sparse=%u lazy=%u bind_skip=%u placed=%u cached_coh=%u",
+   mesa_logi("VegaVK v1.4.5 arch=%u rt_fix=%u sparse=%u lazy=%u bind_skip=%u placed=%u cached_coh=%u",
              arch, device->vega_rt_fix, supported_features.sparseBinding,
              panvk_lazy_inval_enabled(), panvk_bind_skip_enabled(),
              supported_features.memoryMapPlaced, (unsigned)device->kmod.dev->props.cached_coherent_bos);
@@ -784,7 +784,9 @@ panvk_GetPhysicalDeviceQueueFamilyProperties2(
 
    for (uint32_t family = 0; family < ARRAY_SIZE(qfamily_props); family++) {
       if (family == PANVK_QUEUE_FAMILY_BIND &&
-          !physical_device->vk.supported_features.sparseBinding)
+          (!physical_device->vk.supported_features.sparseBinding ||
+           (pan_kmod_dev_is_kbase(physical_device->kmod.dev) &&
+            !debug_get_bool_option("PANVK_BIND_QUEUE_FAMILY", false))))
          break;
 
       vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p) {

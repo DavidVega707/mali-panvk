@@ -519,10 +519,19 @@ render_state_set_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
    }
 
    if (interleaved_zs) {
-      /* Store both Z and S together */
-      struct panvk_image_view *iview = z_iview ? z_iview : s_iview;
-      render->z_pview.store = get_zs_pan_image_view(iview);
-      render->fb.store.zs = pan_fb_store_iview(&render->z_pview.store);
+      /* A packed surface needs one joint store if either aspect must
+       * survive. Keep the spill target above for intermediate renders.
+       */
+      const bool discard_both =
+         PAN_ARCH >= 10 && z_att && s_att &&
+         z_att->storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
+         s_att->storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
+         !z_resolve.dst_iview && !s_resolve.dst_iview && !z_ms2ss && !s_ms2ss;
+      if (!discard_both) {
+         struct panvk_image_view *iview = z_iview ? z_iview : s_iview;
+         render->z_pview.store = get_zs_pan_image_view(iview);
+         render->fb.store.zs = pan_fb_store_iview(&render->z_pview.store);
+      }
 
       /* It's probably possible to make resolve shaders work with interleaved
        * Z/S but it's tricky at best.  For now, skip this optimization in the

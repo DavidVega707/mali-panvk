@@ -982,6 +982,11 @@ bi_emit_load(bi_builder *b, nir_intrinsic_instr *instr, enum bi_seg seg,
 
    bi_instr *I = bi_load_to(b, bits, dest, addr_lo, addr_hi, seg, offset);
    I->mem_access = mem_access;
+   if (b->shader->arch >= 10 && seg == BI_SEG_NONE) {
+      enum gl_access_qualifier access = nir_intrinsic_access(instr);
+      I->reorderable_load = !(access & (ACCESS_VOLATILE | ACCESS_COHERENT)) &&
+                            (access & (ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE));
+   }
    bi_emit_cached_split(b, dest, bits);
 }
 
@@ -4239,6 +4244,30 @@ bi_lower_branch(bi_context *ctx, bi_block *block)
    }
 }
 
+static bool
+bi_nir_has_discard(const nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+            switch (intrin->intrinsic) {
+            case nir_intrinsic_demote:
+            case nir_intrinsic_demote_if:
+            case nir_intrinsic_terminate:
+            case nir_intrinsic_terminate_if:
+               return true;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return false;
+}
+
 static void
 bi_pack_clauses(bi_context *ctx, struct util_dynarray *binary, unsigned offset)
 {
@@ -4587,6 +4616,15 @@ bi_compile_variant_nir(nir_shader *nir,
 
    if (ctx->arch >= 13)
       va_gather_hsr_info(ctx, pinfo);
+
+   /* On Valhall v12, dead OpKill/demote branches (e.g. specialized
+    * alpha_func == 0) may be removed by dead_cf after the last
+    * nir_shader_gather_info(), leaving uses_discard stale and disabling
+    * Early-ZS / FPK for opaque fragment shaders.
+    */
+   if (ctx->arch >= 10 && ctx->stage == MESA_SHADER_FRAGMENT &&
+       ctx->nir->info.fs.uses_discard && !bi_nir_has_discard(ctx->nir))
+      ctx->nir->info.fs.uses_discard = false;
 
    /* update info struct */
    pan_shader_update_info(pinfo, ctx->nir, ctx->arch);
