@@ -18,6 +18,7 @@ struct panvk_device_memory {
    struct {
       uint64_t dev;
       void *host;
+      uint32_t map_count;
    } addr;
 
    /* Decoded texels of the BC tiles in this memory that sparse images use, see

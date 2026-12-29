@@ -30,6 +30,18 @@ GENX(pan_buffer_texture_emit)(const struct pan_buffer_view *bview,
       .raw = false,
    };
 
+   uint32_t tag = PAN_BUF_CVT_TAG_NONE;
+   if (!util_format_is_depth_or_stencil(bview->format) &&
+       util_format_get_component_bits(bview->format,
+                                      UTIL_FORMAT_COLORSPACE_RGB, 0) == 32) {
+      if (util_format_is_pure_uint(bview->format))
+         tag = PAN_BUF_CVT_TAG_UINT;
+      else if (util_format_is_pure_sint(bview->format))
+         tag = PAN_BUF_CVT_TAG_SINT;
+      else if (util_format_is_float(bview->format))
+         tag = PAN_BUF_CVT_TAG_FLOAT;
+   }
+
    uint64_t buffer_size = bview->width_el * stride;
 
    pan_pack(out, BUFFER, cfg) {
@@ -52,6 +64,7 @@ GENX(pan_buffer_texture_emit)(const struct pan_buffer_view *bview,
    if (!util_format_has_alpha(bview->format))
       out->opaque[7] |= PAN_VA_BUF_CVT_NO_ALPHA;
 #endif
+   out->opaque[7] |= tag << PAN_BUF_CVT_TAG_SHIFT;
 }
 
 #elif PAN_ARCH >= 6

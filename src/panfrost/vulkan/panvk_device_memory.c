@@ -377,9 +377,14 @@ panvk_MapMemory2KHR(VkDevice _device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
     *
     *    "memory must not be currently host mapped"
     */
-   if (mem->addr.host)
-      return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
-                          "Memory object already mapped.");
+   if (mem->addr.host) {
+      if (pMemoryMapInfo->flags & VK_MEMORY_MAP_PLACED_BIT_EXT)
+         return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
+                             "Memory object already mapped.");
+      mem->addr.map_count++;
+      *ppData = (char *)mem->addr.host + offset;
+      return VK_SUCCESS;
+   }
 
    void *host_addr = NULL;
    int map_flags = MAP_SHARED;
@@ -401,6 +406,7 @@ panvk_MapMemory2KHR(VkDevice _device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
 
    assert(!host_addr || addr == host_addr);
    mem->addr.host = addr;
+   mem->addr.map_count = 1;
    *ppData = (char *)addr + offset;
 
    return VK_SUCCESS;
@@ -412,6 +418,14 @@ panvk_UnmapMemory2KHR(VkDevice _device,
 {
    VK_FROM_HANDLE(panvk_device, device, _device);
    VK_FROM_HANDLE(panvk_device_memory, mem, pMemoryUnmapInfo->memory);
+
+   if (!mem->addr.host)
+      return VK_SUCCESS;
+
+   if (mem->addr.map_count > 1) {
+      mem->addr.map_count--;
+      return VK_SUCCESS;
+   }
 
    if (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT) {
       void *reserved =
@@ -427,6 +441,7 @@ panvk_UnmapMemory2KHR(VkDevice _device,
    }
 
    mem->addr.host = NULL;
+   mem->addr.map_count = 0;
 
    return VK_SUCCESS;
 }

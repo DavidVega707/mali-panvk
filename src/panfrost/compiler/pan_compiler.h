@@ -656,6 +656,12 @@ pan_res_handle(unsigned table, unsigned index)
  * conversion and is masked off before the conversion is used.
  */
 #define PAN_VA_BUF_CVT_NO_ALPHA BITFIELD_BIT(31)
+#define PAN_BUF_CVT_TAG_SHIFT 28
+#define PAN_BUF_CVT_TAG_MASK  (0x3u << PAN_BUF_CVT_TAG_SHIFT)
+#define PAN_BUF_CVT_TAG_NONE  0u
+#define PAN_BUF_CVT_TAG_FLOAT 1u
+#define PAN_BUF_CVT_TAG_UINT  2u
+#define PAN_BUF_CVT_TAG_SINT  3u
 
 void pan_disassemble(FILE *fp, const void *code, size_t size, uint64_t gpu_id,
                      bool verbose);

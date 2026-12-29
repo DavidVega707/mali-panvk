@@ -556,6 +556,9 @@ kbase_gpu_stats_collect(struct panvk_gpu_queue *queue, uint32_t subqueue)
    panvk_gpu_stats_busy(freq, devmem, 0, 0);
 }
 
+static void kbase_subqueue_publish_batch(struct panvk_gpu_queue *queue,
+                                         uint32_t touched);
+
 static VkResult
 kbase_subqueue_reserve_ring(struct panvk_gpu_queue *queue,
                             uint32_t subqueue)
@@ -573,6 +576,10 @@ kbase_subqueue_reserve_ring(struct panvk_gpu_queue *queue,
 
    if (subq->kbase.insert - extract + required <= KBASE_RINGBUF_SIZE)
       return VK_SUCCESS;
+
+   /* Flush any deferred ring writes from the current submit batch before
+    * waiting for the GPU to drain the ring (avoids deadlock on >128 CBs). */
+   kbase_subqueue_publish_batch(queue, BITFIELD_MASK(PANVK_SUBQUEUE_COUNT));
 
    VkResult result = kbase_subqueue_wait_seqno(
       queue, subqueue, subq->kbase.emitted_jobs, BITFIELD_BIT(subqueue),

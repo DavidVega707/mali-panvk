@@ -1284,12 +1284,13 @@ lower_buf_image_access(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       break;
    case nir_intrinsic_image_load: {
       nir_alu_type dest_type = nir_intrinsic_dest_type(intr);
-      if (*arch >= 9)
-         icd = pan_nir_load_va_buf_cvt(b, res_handle, dest_type, *arch);
-
-      nir_def *loaded_mem = nir_load_global_cvt_pan(
-         b, intr->def.num_components, intr->def.bit_size, texel_addr, icd,
-         .dest_type = dest_type);
+      nir_def *loaded_mem = (*arch >= 9)
+         ? pan_nir_load_va_buf_texel(b, intr->def.num_components,
+                                     intr->def.bit_size, texel_addr,
+                                     res_handle, dest_type, *arch)
+         : nir_load_global_cvt_pan(b, intr->def.num_components,
+                                   intr->def.bit_size, texel_addr, icd,
+                                   .dest_type = dest_type);
       nir_def_replace(&intr->def, loaded_mem);
       break;
    }
