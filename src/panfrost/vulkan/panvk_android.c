@@ -484,10 +484,17 @@ panvk_GetSwapchainGrallocUsageANDROID(VkDevice device, VkFormat format,
 {
    VkResult result = vk_common_GetSwapchainGrallocUsageANDROID(
       device, format, imageUsage, grallocUsage);
-   if (result == VK_SUCCESS && panvk_android_is_kbase(device))
+   if (result == VK_SUCCESS && panvk_android_is_kbase(device)) {
       *grallocUsage |= MALI_GRALLOC_USAGE_NO_AFBC | GRALLOC_USAGE_HW_COMPOSER |
-                       GRALLOC_USAGE_SW_READ_RARELY |
-                       GRALLOC_USAGE_SW_WRITE_RARELY;
+                       GRALLOC_USAGE_SW_READ_OFTEN |
+                       GRALLOC_USAGE_SW_WRITE_OFTEN;
+      static bool logged1;
+      if (!logged1) {
+         logged1 = true;
+         mesa_logi("panvk: GetSwapchainGrallocUsageANDROID forced linear usage=0x%x",
+                   *grallocUsage);
+      }
+   }
    return result;
 }
 
@@ -502,10 +509,19 @@ panvk_GetSwapchainGrallocUsage2ANDROID(
       device, format, imageUsage, swapchainImageUsage, grallocConsumerUsage,
       grallocProducerUsage);
    if (result == VK_SUCCESS && panvk_android_is_kbase(device)) {
-      *grallocProducerUsage |=
-         MALI_GRALLOC_USAGE_NO_AFBC | GRALLOC_USAGE_SW_WRITE_RARELY;
+      *grallocProducerUsage |= MALI_GRALLOC_USAGE_NO_AFBC |
+                               GRALLOC_USAGE_HW_COMPOSER |
+                               GRALLOC_USAGE_SW_READ_OFTEN |
+                               GRALLOC_USAGE_SW_WRITE_OFTEN;
       *grallocConsumerUsage |=
-         GRALLOC_USAGE_HW_COMPOSER | GRALLOC_USAGE_SW_READ_RARELY;
+         GRALLOC_USAGE_HW_COMPOSER | GRALLOC_USAGE_SW_READ_OFTEN;
+      static bool logged2;
+      if (!logged2) {
+         logged2 = true;
+         mesa_logi("panvk: GetSwapchainGrallocUsage2ANDROID forced linear prod=0x%llx cons=0x%llx",
+                   (unsigned long long)*grallocProducerUsage,
+                   (unsigned long long)*grallocConsumerUsage);
+      }
    }
    return result;
 }

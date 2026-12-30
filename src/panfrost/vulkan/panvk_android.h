@@ -18,7 +18,9 @@ struct panvk_device;
 #define MALI_GRALLOC_USAGE_NO_AFBC    (1u << 29)
 #define GRALLOC_USAGE_HW_COMPOSER     (1u << 11)
 #define GRALLOC_USAGE_SW_READ_RARELY  (1u << 1)
+#define GRALLOC_USAGE_SW_READ_OFTEN   (3u << 0)
 #define GRALLOC_USAGE_SW_WRITE_RARELY (1u << 5)
+#define GRALLOC_USAGE_SW_WRITE_OFTEN  (3u << 4)
 
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
 
