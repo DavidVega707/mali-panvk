@@ -577,9 +577,9 @@ kbase_subqueue_reserve_ring(struct panvk_gpu_queue *queue,
    if (subq->kbase.insert - extract + required <= KBASE_RINGBUF_SIZE)
       return VK_SUCCESS;
 
-   /* Flush any deferred ring writes from the current submit batch before
-    * waiting for the GPU to drain the ring (avoids deadlock on >128 CBs). */
-   kbase_subqueue_publish_batch(queue, BITFIELD_MASK(PANVK_SUBQUEUE_COUNT));
+   /* Flush any deferred ring writes for this subqueue before waiting for the
+    * GPU to drain the ring (avoids deadlock on >128 CBs in one submit). */
+   kbase_subqueue_publish_batch(queue, BITFIELD_BIT(subqueue));
 
    VkResult result = kbase_subqueue_wait_seqno(
       queue, subqueue, subq->kbase.emitted_jobs, BITFIELD_BIT(subqueue),
@@ -587,11 +587,18 @@ kbase_subqueue_reserve_ring(struct panvk_gpu_queue *queue,
    if (result != VK_SUCCESS)
       return result;
 
-   extract = *(volatile uint64_t *)(output_page +
-                                    CS_USER_IO_OUTPUT_CS_EXTRACT);
-   if (subq->kbase.insert - extract + required > KBASE_RINGBUF_SIZE)
-      return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                          "kbase: CS ring did not reclaim consumed space");
+   /* The job seqno store can become visible slightly before CSF firmware
+    * advances CS_EXTRACT in the output page; wait briefly for reclaim. */
+   for (unsigned spin = 0; spin < 1000; spin++) {
+      extract = *(volatile uint64_t *)(output_page +
+                                       CS_USER_IO_OUTPUT_CS_EXTRACT);
+      if (subq->kbase.insert - extract + required <= KBASE_RINGBUF_SIZE)
+         return VK_SUCCESS;
+      os_time_sleep(50);
+   }
+
+   return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "kbase: CS ring did not reclaim consumed space");
 
    return VK_SUCCESS;
 }

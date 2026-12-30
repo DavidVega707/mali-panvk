@@ -263,7 +263,8 @@ panvk_bc_lowmem_format(VkFormat format)
    case VK_FORMAT_BC2_SRGB_BLOCK:
    case VK_FORMAT_BC3_UNORM_BLOCK:
    case VK_FORMAT_BC3_SRGB_BLOCK:
-      return VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK;
+      /* Keep exact S3TC decode for BC2/BC3 gradients (ETC2 quantizes 4-stop ramps). */
+      return VK_FORMAT_UNDEFINED;
    case VK_FORMAT_BC4_UNORM_BLOCK:
       return VK_FORMAT_EAC_R11_UNORM_BLOCK;
    case VK_FORMAT_BC4_SNORM_BLOCK:
