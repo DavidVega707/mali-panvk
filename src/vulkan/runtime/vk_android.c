@@ -1531,8 +1531,28 @@ vk_android_get_ahb_image_properties(
 
    ahb_usage_props =
       vk_find_struct(props->pNext, ANDROID_HARDWARE_BUFFER_USAGE_ANDROID);
-   if (ahb_usage_props)
+   if (ahb_usage_props) {
       ahb_usage_props->androidHardwareBufferUsage = ahb_usage;
+
+      /* Android 13+ reads swapchain image AHB usage from here and never calls
+       * GetSwapchainGrallocUsage{,2}ANDROID. Request CPU_READ/WRITE_RARELY for
+       * uncompressed linear scanout buffers so MediaTek HWC DPU does not
+       * display compressed AFBC frames as grey. */
+      const char *wsi_afbc = getenv("MESA_ANDROID_WSI_AFBC");
+      if ((info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+          !(info->flags & VK_IMAGE_CREATE_PROTECTED_BIT) &&
+          (!wsi_afbc || wsi_afbc[0] != '1')) {
+         ahb_usage_props->androidHardwareBufferUsage |=
+            AHARDWAREBUFFER_USAGE_CPU_READ_RARELY |
+            AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY;
+         static bool logged_ahb_linear;
+         if (!logged_ahb_linear) {
+            logged_ahb_linear = true;
+            mesa_logi("vk_android: ahb_image_properties forced linear usage=0x%" PRIx64,
+                      ahb_usage_props->androidHardwareBufferUsage);
+         }
+      }
+   }
 
    return VK_SUCCESS;
 }
