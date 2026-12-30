@@ -24,6 +24,7 @@
 #endif
 
 #include "vk_util.h"
+#include "vk_queue.h"
 #include "wsi_common.h"
 
 static VKAPI_PTR PFN_vkVoidFunction
