@@ -3,13 +3,18 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <errno.h>
+#include <poll.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "panvk_android.h"
 
 #include "panvk_device.h"
+#include "panvk_entrypoints.h"
 #include "panvk_image.h"
+#include "panvk_physical_device.h"
+#include "util/log.h"
 
 #include "vndk/hardware_buffer.h"
 #include "vulkan/vk_android_native_buffer.h"
@@ -454,4 +459,79 @@ panvk_GetAndroidHardwareBufferPropertiesANDROID(
 
    pProperties->allocationSize = real_size;
    return VK_SUCCESS;
+}
+
+/*
+ * On Mali/MediaTek gralloc (kbase devices), swapchain buffers requested with
+ * GPU-only usage come back AFBC-compressed in an opaque layout that PanVK
+ * cannot import cleanly. Requesting NO_AFBC + HW_COMPOSER + SW_READ/WRITE
+ * forces linear allocation on both Arm and MediaTek gralloc implementations.
+ */
+static bool
+panvk_android_is_kbase(VkDevice device)
+{
+   VK_FROM_HANDLE(panvk_device, dev, device);
+   struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(dev->vk.physical);
+   return phys_dev->kbase_node_path[0] != '\0';
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_GetSwapchainGrallocUsageANDROID(VkDevice device, VkFormat format,
+                                      VkImageUsageFlags imageUsage,
+                                      int *grallocUsage)
+{
+   VkResult result = vk_common_GetSwapchainGrallocUsageANDROID(
+      device, format, imageUsage, grallocUsage);
+   if (result == VK_SUCCESS && panvk_android_is_kbase(device))
+      *grallocUsage |= MALI_GRALLOC_USAGE_NO_AFBC | GRALLOC_USAGE_HW_COMPOSER |
+                       GRALLOC_USAGE_SW_READ_RARELY |
+                       GRALLOC_USAGE_SW_WRITE_RARELY;
+   return result;
+}
+
+#if ANDROID_API_LEVEL >= 26
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_GetSwapchainGrallocUsage2ANDROID(
+   VkDevice device, VkFormat format, VkImageUsageFlags imageUsage,
+   VkSwapchainImageUsageFlagsANDROID swapchainImageUsage,
+   uint64_t *grallocConsumerUsage, uint64_t *grallocProducerUsage)
+{
+   VkResult result = vk_common_GetSwapchainGrallocUsage2ANDROID(
+      device, format, imageUsage, swapchainImageUsage, grallocConsumerUsage,
+      grallocProducerUsage);
+   if (result == VK_SUCCESS && panvk_android_is_kbase(device)) {
+      *grallocProducerUsage |=
+         MALI_GRALLOC_USAGE_NO_AFBC | GRALLOC_USAGE_SW_WRITE_RARELY;
+      *grallocConsumerUsage |=
+         GRALLOC_USAGE_HW_COMPOSER | GRALLOC_USAGE_SW_READ_RARELY;
+   }
+   return result;
+}
+#endif
+
+/*
+ * On kbase, DRM syncobj import ioctls are not backed by the display sync_file,
+ * so wait for the compositor acquire fence on the CPU before handing the image
+ * back to the app.
+ */
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_AcquireImageANDROID(VkDevice device, VkImage image, int nativeFenceFd,
+                          VkSemaphore semaphore, VkFence fence)
+{
+   if (nativeFenceFd >= 0 && panvk_android_is_kbase(device)) {
+      struct pollfd pfd = {.fd = nativeFenceFd, .events = POLLIN};
+      int ret;
+      do {
+         ret = poll(&pfd, 1, 5000);
+      } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
+      if (ret <= 0)
+         mesa_logw("panvk: acquire fence did not signal (poll %d), continuing",
+                   ret);
+      close(nativeFenceFd);
+      nativeFenceFd = -1;
+   }
+
+   return vk_common_AcquireImageANDROID(device, image, nativeFenceFd, semaphore,
+                                        fence);
 }
