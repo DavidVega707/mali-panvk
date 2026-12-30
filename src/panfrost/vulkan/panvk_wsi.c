@@ -1082,6 +1082,19 @@ panvk_QueueSignalReleaseImageANDROID(VkQueue queue,
                                      const VkSemaphore *pWaitSemaphores,
                                      VkImage image, int *pNativeFenceFd)
 {
+   static int sync_present = -1;
+   if (unlikely(sync_present < 0)) {
+      const char *e = getenv("PANVK_KBASE_SYNC_PRESENT");
+      sync_present = (e && e[0] == '1') ? 1 : 0;
+   }
+   if (unlikely(sync_present)) {
+      VK_FROM_HANDLE(vk_queue, q, queue);
+      VkResult wr = q->base.device->dispatch_table.QueueWaitIdle(queue);
+      if (pNativeFenceFd)
+         *pNativeFenceFd = -1;
+      return wr;
+   }
+
    if (likely(!panvk_fps_enabled()))
       return vk_common_QueueSignalReleaseImageANDROID(
          queue, waitSemaphoreCount, pWaitSemaphores, image, pNativeFenceFd);

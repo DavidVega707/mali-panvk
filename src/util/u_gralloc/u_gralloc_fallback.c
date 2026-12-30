@@ -532,6 +532,8 @@ panvk_v19_query_mapper(const native_handle_t *raw, struct u_gralloc_buffer_basic
    if (rl || rf || rm || ra || rp || fr) return -EINVAL;
    out->drm_fourcc = fourcc;
    out->modifier = modifier;
+   out->alloc_size = allocation;
+   out->layer_count = layer_count;
    mesa_logi("[P0A-V19-FULLPLANE] accepted fourcc=0x%08x modifier=0x%016llx planes=%d",
              out->drm_fourcc, (unsigned long long)out->modifier, out->num_planes);
    return 0;

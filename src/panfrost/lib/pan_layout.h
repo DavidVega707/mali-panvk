@@ -137,6 +137,7 @@ struct pan_image_layout_constraints {
 
    /* Row pitch in bytes. Non-zero if layout is explicit. */
    uint32_t wsi_row_pitch_B;
+   uint64_t wsi_plane_size_B;
 
    /* Array stride in bytes for explicit multi-layer imports. When non-zero
     * and array_size > 1, used as array_stride_B directly. */

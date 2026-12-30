@@ -170,6 +170,12 @@ pan_mod_afbc_init_slice_layout(
    slayout->afbc.surface_stride_B = surf_stride_B;
    slayout->size_B = surf_stride_B * mip_extent_px.depth;
 
+   if (use_explicit_layout && mip_extent_px.depth == 1 &&
+       layout_constraints->wsi_plane_size_B > slayout->size_B) {
+      slayout->afbc.surface_stride_B = layout_constraints->wsi_plane_size_B;
+      slayout->size_B = layout_constraints->wsi_plane_size_B;
+   }
+
    if (hdr_surf_size_B > UINT32_MAX)
       return false;
 

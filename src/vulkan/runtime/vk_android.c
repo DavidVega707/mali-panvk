@@ -190,6 +190,9 @@ vk_gralloc_to_drm_explicit_layout(
       out_layouts[i].rowPitch = info.strides[i];
    }
 
+   if (info.num_planes == 1 && info.layer_count <= 1 && info.alloc_size > 0)
+      out_layouts[0].size = info.alloc_size;
+
    /* Compute arrayPitch for multi-layer buffers. The gralloc HAL does not
     * expose a per-layer stride directly, but we can derive it from the
     * total allocation size and layer count. Disjoint multi-plane buffers
@@ -488,7 +491,20 @@ vk_common_GetSwapchainGrallocUsageANDROID(VkDevice device, VkFormat format,
                                           VkImageUsageFlags imageUsage,
                                           int *grallocUsage)
 {
-   return setup_gralloc0_usage(format, imageUsage, grallocUsage);
+   VkResult result = setup_gralloc0_usage(format, imageUsage, grallocUsage);
+   if (result == VK_SUCCESS) {
+      const char *allow_afbc = getenv("PANVK_GRALLOC_ALLOW_AFBC");
+      if (!allow_afbc || allow_afbc[0] != '1') {
+         *grallocUsage |= (1u << 29) | (1u << 11) | (3u << 0) | (3u << 4);
+         static bool logged_u1;
+         if (!logged_u1) {
+            logged_u1 = true;
+            mesa_logi("vk_common: GetSwapchainGrallocUsageANDROID linear usage=0x%x",
+                      *grallocUsage);
+         }
+      }
+   }
+   return result;
 }
 
 
@@ -687,6 +703,21 @@ vk_common_GetSwapchainGrallocUsage2ANDROID(
    /* for front buffer rendering */
    if (swapchainImageUsage & VK_SWAPCHAIN_IMAGE_USAGE_SHARED_BIT_ANDROID)
       *grallocProducerUsage |= vk_android_get_front_buffer_usage();
+
+   {
+      const char *allow_afbc = getenv("PANVK_GRALLOC_ALLOW_AFBC");
+      if (!allow_afbc || allow_afbc[0] != '1') {
+         *grallocProducerUsage |= (1u << 29) | (1u << 11) | (3u << 0) | (3u << 4);
+         *grallocConsumerUsage |= (1u << 11) | (3u << 0);
+         static bool logged_u2;
+         if (!logged_u2) {
+            logged_u2 = true;
+            mesa_logi("vk_common: GetSwapchainGrallocUsage2ANDROID linear prod=0x%llx cons=0x%llx",
+                      (unsigned long long)*grallocProducerUsage,
+                      (unsigned long long)*grallocConsumerUsage);
+         }
+      }
+   }
 
    return VK_SUCCESS;
 }

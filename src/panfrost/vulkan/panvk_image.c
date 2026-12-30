@@ -681,6 +681,7 @@ panvk_image_init_layouts(struct panvk_image *image,
          plane_layout = (struct pan_image_layout_constraints){
             .offset_B = explicit_info->pPlaneLayouts[plane].offset,
             .wsi_row_pitch_B = explicit_info->pPlaneLayouts[plane].rowPitch,
+            .wsi_plane_size_B = explicit_info->pPlaneLayouts[plane].size,
             .wsi_array_pitch_B = explicit_info->pPlaneLayouts[plane].arrayPitch,
             .strict = use_strict_import,
          };
