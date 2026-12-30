@@ -320,6 +320,41 @@ panvk_per_arch(device_gpu_prerast_tess_arena2)(struct panvk_device *dev)
    simple_mtx_unlock(&dev->gpu_prerast_lock);
    return ret;
 }
+
+uint64_t
+panvk_per_arch(device_gpu_prerast_vp_runs)(struct panvk_device *dev,
+                                           uint64_t size)
+{
+   uint64_t addr = 0;
+
+   simple_mtx_lock(&dev->gpu_prerast_lock);
+   struct panvk_priv_bo *bo =
+      util_dynarray_num_elements(&dev->gpu_prerast_vp_bos,
+                                 struct panvk_priv_bo *)
+         ? util_dynarray_top(&dev->gpu_prerast_vp_bos, struct panvk_priv_bo *)
+         : NULL;
+
+   if (!bo || pan_kmod_bo_size(bo->bo) < size) {
+      /* Round up, so that slowly growing draws do not add a BO each. */
+      const uint64_t alloc_size = util_next_power_of_two64(MAX2(size, 1 << 20));
+
+      if (panvk_priv_bo_create(
+             dev, alloc_size,
+             panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_NO_MMAP),
+             VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, "GPU prerast vp runs",
+             &bo) == VK_SUCCESS) {
+         util_dynarray_append(&dev->gpu_prerast_vp_bos, bo);
+         mesa_logi("panvk: gpu_prerast viewport run list memory, %llu MiB",
+                   (unsigned long long)(alloc_size >> 20));
+      } else {
+         bo = NULL;
+      }
+   }
+   if (bo)
+      addr = bo->addr.dev;
+   simple_mtx_unlock(&dev->gpu_prerast_lock);
+   return addr;
+}
 #endif
 
 static VkResult
@@ -1042,6 +1077,7 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
    device->gpu_prerast_tess_wanted =
       device->vk.enabled_features.tessellationShader;
    simple_mtx_init(&device->gpu_prerast_lock, mtx_plain);
+   util_dynarray_init(&device->gpu_prerast_vp_bos, NULL);
    simple_mtx_init(&device->jm_tls_lock, mtx_plain);
    util_dynarray_init(&device->jm_tls_bos, NULL);
    device->tess_opt.fuse = debug_get_num_option("PANVK_TESS_FUSE", 1) != 0;
@@ -1349,6 +1385,10 @@ err_free_priv_bos:
    util_dynarray_fini(&device->jm_tls_bos);
    simple_mtx_destroy(&device->jm_tls_lock);
    panvk_priv_bo_unref(device->gpu_prerast_syncs);
+   util_dynarray_foreach(&device->gpu_prerast_vp_bos, struct panvk_priv_bo *,
+                         vp_bo)
+      panvk_priv_bo_unref(*vp_bo);
+   util_dynarray_fini(&device->gpu_prerast_vp_bos);
    panvk_pool_free_mem(&device->gpu_prerast_tess_arena2);
    panvk_pool_free_mem(&device->gpu_prerast_tess_arena);
    panvk_pool_free_mem(&device->gpu_prerast_arena);
@@ -1442,6 +1482,10 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
    util_dynarray_fini(&device->jm_tls_bos);
    simple_mtx_destroy(&device->jm_tls_lock);
    panvk_priv_bo_unref(device->gpu_prerast_syncs);
+   util_dynarray_foreach(&device->gpu_prerast_vp_bos, struct panvk_priv_bo *,
+                         vp_bo)
+      panvk_priv_bo_unref(*vp_bo);
+   util_dynarray_fini(&device->gpu_prerast_vp_bos);
    panvk_pool_free_mem(&device->gpu_prerast_tess_arena2);
    panvk_pool_free_mem(&device->gpu_prerast_tess_arena);
    panvk_pool_free_mem(&device->gpu_prerast_arena);

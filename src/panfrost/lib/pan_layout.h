@@ -74,6 +74,10 @@ struct pan_image_slice_layout {
    /* Size of the MIP level in bytes. */
    uint64_t size_B;
 
+   /* If not zero, only this many bytes of the level are ever used, and the
+    * next one can start there.  Texture descriptors still need size_B. */
+   uint64_t used_B;
+
    /* Some properties have a different meaning depending on the modifier.
     * Those are placed in different structs under a union. */
    union {

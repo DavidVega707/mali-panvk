@@ -122,11 +122,14 @@ pan_image_layout_init(
    for (unsigned l = 0; l < props->nr_slices; ++l) {
       struct pan_image_slice_layout *slayout = &layout->slices[l];
 
+      slayout->used_B = 0;
+
       if (!mod_handler->init_slice_layout(props, plane_idx, mip_extent_px,
                                           &layout_constraints, slayout))
          return false;
 
-      layout_constraints.offset_B += slayout->size_B;
+      layout_constraints.offset_B +=
+         slayout->used_B ? slayout->used_B : slayout->size_B;
 
       /* Add a CRC buffer at level 0 if necessary */
       if (l == 0 && props->crc) {

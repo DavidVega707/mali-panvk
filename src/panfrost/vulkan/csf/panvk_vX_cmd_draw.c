@@ -154,15 +154,25 @@ generate_fn_set_fbds_provoking_vertex(struct panvk_device *dev,
       /* normal scratch regs */
       struct cs_index scratch_reg = cs_scratch_reg32(&b, 1);
       struct cs_index fbd_addr = cs_scratch_reg64(&b, 2);
+#if PAN_ARCH >= 11
+      struct cs_index mask_reg = cs_scratch_reg32(&b, 4);
+      cs_move32_to(&b, mask_reg, ~(1u << 14));
+#endif
 
-      cs_add_imm64(&b, fbd_addr, cs_sr_reg64(&b, FRAGMENT, FBD_POINTER), 0);
+      const uint32_t fbd_tag = get_fbd_tag(has_zs_ext, rt_count);
+      cs_add_imm64(&b, fbd_addr, cs_sr_reg64(&b, FRAGMENT, FBD_POINTER),
+                   -(int32_t)fbd_tag);
 
       cs_while(&b, MALI_CS_CONDITION_GREATER, fbd_count) {
          /* provoking_vertex flag is bit 14 of word 11 */
          unsigned offset = 11 * 4;
          cs_load32_to(&b, scratch_reg, fbd_addr, offset);
          cs_flush_loads(&b);
+#if PAN_ARCH >= 11
+         cs_and32(&b, scratch_reg, scratch_reg, mask_reg);
+#else
          cs_add_imm32(&b, scratch_reg, scratch_reg, -(1 << 14));
+#endif
          cs_store32(&b, scratch_reg, fbd_addr, offset);
          cs_flush_stores(&b);
 
@@ -5499,10 +5509,11 @@ gpu_prerast_vp_prepare(struct panvk_cmd_buffer *cmdbuf, uint64_t arena,
       return false;
    }
 
-   struct pan_ptr runs = panvk_cmd_alloc_dev_mem(cmdbuf, desc, run_bytes, 16);
-   struct pan_ptr out = panvk_cmd_alloc_dev_mem(cmdbuf, desc, index_bytes, 16);
+   run_bytes = ALIGN_POT(run_bytes, 64);
+   const uint64_t runs = panvk_per_arch(device_gpu_prerast_vp_runs)(
+      to_panvk_device(cmdbuf->vk.base.device), run_bytes + index_bytes);
 
-   if (!runs.gpu || !out.gpu) {
+   if (!runs) {
       vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return false;
    }
@@ -5510,8 +5521,8 @@ gpu_prerast_vp_prepare(struct panvk_cmd_buffer *cmdbuf, uint64_t arena,
    *args = (struct panlib_vp_runs_launch_args) {
       .in_indices = in_indices,
       .records = records,
-      .out_indices = out.gpu,
-      .header = runs.gpu,
+      .out_indices = runs + run_bytes,
+      .header = runs,
       .outputs_written = outputs,
       .counts = counts,
       .record_stride = record_stride,

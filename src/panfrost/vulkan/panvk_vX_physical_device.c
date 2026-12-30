@@ -130,8 +130,8 @@ panvk_per_arch(get_physical_device_extensions)(
       .KHR_incremental_present = true,
       .KHR_present_id = true,
       .KHR_present_id2 = true,
-      .KHR_present_wait = true,
-      .KHR_present_wait2 = true,
+      .KHR_present_wait = !device->kbase_node_path[0],
+      .KHR_present_wait2 = !device->kbase_node_path[0],
       .KHR_swapchain = true,
       .KHR_swapchain_mutable_format = true,
       .KHR_swapchain_maintenance1 = true,
@@ -838,10 +838,10 @@ panvk_per_arch(get_physical_device_features)(
       .presentId2 = true,
 
       /* VK_KHR_present_wait */
-      .presentWait = true,
+      .presentWait = !device->kbase_node_path[0],
 
       /* VK_KHR_present_wait2 */
-      .presentWait2 = true,
+      .presentWait2 = !device->kbase_node_path[0],
 #endif
 
       /* VK_EXT_device_address_binding_report */

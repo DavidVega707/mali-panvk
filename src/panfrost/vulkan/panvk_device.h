@@ -232,6 +232,9 @@ struct panvk_device {
    /* Second tessellation arena, CSF only, at the first draw that picks it
     * (csf-v11 tess-arenas, see device_gpu_prerast_tess_arena2()). */
    struct panvk_priv_mem gpu_prerast_tess_arena2;
+   /* Viewport run lists, see device_gpu_prerast_vp_runs(). The last one is
+    * the largest, recorded command buffers may still use the others. */
+   struct util_dynarray gpu_prerast_vp_bos;
    bool gpu_prerast_wanted;
    bool gpu_prerast_tess_wanted;
    simple_mtx_t gpu_prerast_lock;
@@ -582,6 +585,14 @@ panvk_per_arch(device_gpu_prerast_arena)(struct panvk_device *dev, bool tess);
  * is 1 or the allocation failed: the draw then uses the first arena. */
 struct panvk_priv_mem
 panvk_per_arch(device_gpu_prerast_tess_arena2)(struct panvk_device *dev);
+
+/* Address of at least size bytes for the run list and indices of a draw that
+ * selects viewports. Such draws own the gpu_prerast arena from before the list
+ * is written until the draw is done, so they can all use the same memory.
+ * Returns 0 if the allocation failed. */
+uint64_t
+panvk_per_arch(device_gpu_prerast_vp_runs)(struct panvk_device *dev,
+                                           uint64_t size);
 
 static inline VkResult
 panvk_common_check_status(struct panvk_device *dev)
