@@ -129,10 +129,13 @@ lower_tcs_impl(nir_builder *b, nir_intrinsic_instr *intr,
        * otherwise a subgroup scope suffices since a patch fits in a subgroup.
        * Drivers that can't ignore the shader-output barrier must preserve it
        * against the lowered global memory. */
+      mesa_scope patch_scope =
+         b->shader->info.tess.tcs_vertices_out > 16 ? SCOPE_WORKGROUP
+                                                    : SCOPE_SUBGROUP;
       mesa_scope execution_scope =
-         modes ? nir_intrinsic_execution_scope(intr) : SCOPE_SUBGROUP;
+         modes ? nir_intrinsic_execution_scope(intr) : patch_scope;
       mesa_scope memory_scope =
-         modes ? nir_intrinsic_memory_scope(intr) : SCOPE_SUBGROUP;
+         modes ? nir_intrinsic_memory_scope(intr) : patch_scope;
       if (!can_ignore_shader_out_barriers)
          modes |= nir_var_mem_global;
 

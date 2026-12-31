@@ -1618,7 +1618,9 @@ panvk_gpu_prerast_is_restart(nir_builder *b, nir_def *restart_en,
 static bool
 panvk_gpu_prerast_merge_wg(nir_shader *nir)
 {
-   if (!PANVK_PERF(PRERAST_MERGE_WG))
+   /* Valhall v12+ merged workgroups on 1x1x1 gpu_prerast VS/GS dispatches
+    * drops half of instanced GS invocations (matches VegaVK 97d1f65). */
+   if (PAN_ARCH >= 12 || !PANVK_PERF(PRERAST_MERGE_WG))
       return false;
 
    assert(nir->info.stage == MESA_SHADER_COMPUTE);
@@ -6396,6 +6398,8 @@ panvk_compile_shader(struct panvk_device *dev,
       shader->gpu_prerast.has_side_effects = nir->info.writes_memory;
 
       NIR_PASS(_, nir, nir_lower_var_copies);
+      NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+               nir_var_shader_in | nir_var_shader_out, UINT32_MAX);
       NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
                glsl_type_size, 0);
       NIR_PASS(_, nir, nir_opt_constant_folding);
