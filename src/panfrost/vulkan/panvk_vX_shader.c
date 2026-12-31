@@ -3673,6 +3673,83 @@ panvk_v7_lower_divergent_tex(nir_shader *nir, bool all)
 }
 #endif
 
+#if PAN_ARCH >= 9
+/* robustImageAccess2 for storage images: out-of-bounds loads return zero
+ * (with 1 in the components the format lacks), stores and atomics are dropped. */
+static bool
+is_robust_image_intr(const nir_intrinsic_instr *intr, UNUSED const void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* robustImageAccess2 for texel fetches: an out-of-bounds coordinate, level or
+ * sample reads zero. The fetch itself goes to texel 0 of level 0, so it never
+ * leaves the image. */
+static bool
+lower_robust_txf(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
+{
+   if ((tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms) ||
+       tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
+      return false;
+
+   const int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (coord_idx < 0)
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+
+   nir_def *coord = tex->src[coord_idx].src.ssa;
+   const int offset_idx = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+   if (offset_idx >= 0) {
+      coord = nir_iadd(b, coord, nir_pad_vector_imm_int(b, tex->src[offset_idx].src.ssa, 0,
+                                                       coord->num_components));
+      nir_tex_instr_remove_src(tex, offset_idx);
+   }
+
+   const int lod_idx = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   nir_def *lod = lod_idx >= 0 ? tex->src[lod_idx].src.ssa : nir_imm_int(b, 0);
+
+   nir_def *size = nir_build_texture_query(b, tex, nir_texop_txs, coord->num_components,
+                                           nir_type_int32, false, true);
+   nir_tex_instr *txs = nir_instr_as_tex(nir_def_instr(size));
+   nir_src_rewrite(&txs->src[nir_tex_instr_src_index(txs, nir_tex_src_lod)].src, lod);
+   nir_def *levels = nir_build_texture_query(b, tex, nir_texop_query_levels, 1,
+                                             nir_type_int32, false, false);
+
+   nir_def *in_bounds =
+      nir_iand(b, nir_ball(b, nir_ult(b, coord, size)), nir_ult(b, lod, levels));
+
+   const int ms_idx = nir_tex_instr_src_index(tex, nir_tex_src_ms_index);
+   if (ms_idx >= 0) {
+      nir_def *samples = nir_build_texture_query(b, tex, nir_texop_texture_samples, 1,
+                                                 nir_type_int32, false, false);
+      nir_def *s = tex->src[ms_idx].src.ssa;
+      in_bounds = nir_iand(b, in_bounds, nir_ult(b, s, samples));
+      nir_src_rewrite(&tex->src[ms_idx].src, nir_bcsel(b, in_bounds, s, nir_imm_int(b, 0)));
+   }
+
+   nir_src_rewrite(&tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src,
+                   nir_bcsel(b, in_bounds, coord, nir_imm_zero(b, coord->num_components, 32)));
+   if (lod_idx >= 0)
+      nir_src_rewrite(&tex->src[nir_tex_instr_src_index(tex, nir_tex_src_lod)].src,
+                      nir_bcsel(b, in_bounds, lod, nir_imm_int(b, 0)));
+
+   b->cursor = nir_after_instr(&tex->instr);
+   nir_def *zero = nir_imm_zero(b, tex->def.num_components, tex->def.bit_size);
+   nir_def *res = nir_bcsel(b, in_bounds, &tex->def, zero);
+   nir_def_rewrite_uses_after(&tex->def, res);
+   return true;
+}
+#endif
+
 static void
 panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
                 uint32_t set_layout_count,
@@ -3717,6 +3794,13 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
          .set_layouts = set_layouts,
       };
       NIR_PASS(_, nir, panvk_v7_lower_robust_image2, &ria2_state);
+   }
+#else
+   if (rs->images ==
+       VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2_EXT) {
+      NIR_PASS(_, nir, nir_lower_robust_access, is_robust_image_intr, NULL);
+      NIR_PASS(_, nir, nir_shader_tex_pass, lower_robust_txf,
+               nir_metadata_control_flow, NULL);
    }
 #endif
 

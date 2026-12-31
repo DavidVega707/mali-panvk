@@ -587,15 +587,16 @@ panvk_bc_shadow_info(const struct panvk_image *image, VkImageCreateInfo *info,
       return;
    }
 
+   const bool bc1 = image->vk.format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK &&
+                    image->vk.format <= VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
    const bool bc12 = image->vk.format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK &&
                      image->vk.format <= VK_FORMAT_BC2_SRGB_BLOCK;
-   /* BC1 RGB (no alpha) and BC7: 16 (8 bpp), sampling cost unchanged. */
-   const bool bc8 = image->vk.format == VK_FORMAT_BC1_RGB_UNORM_BLOCK ||
-                    image->vk.format == VK_FORMAT_BC1_RGB_SRGB_BLOCK ||
-                    image->vk.format == VK_FORMAT_BC7_UNORM_BLOCK ||
+   /* BC7: 16 (8 bpp), sampling cost unchanged. BC1 stays lossless by default
+    * (AFRC CU=16 shifts endpoints like 255->253). */
+   const bool bc8 = image->vk.format == VK_FORMAT_BC7_UNORM_BLOCK ||
                     image->vk.format == VK_FORMAT_BC7_SRGB_BLOCK;
    const unsigned cu =
-      debug_get_num_option("PANVK_BC_AFRC", bc8 ? 16 : bc12 ? 24 : 32);
+      debug_get_num_option("PANVK_BC_AFRC", bc1 ? 0 : bc8 ? 16 : bc12 ? 24 : 32);
 
    if ((cu == 16 || cu == 24 || cu == 32) &&
        image->bc_format == VK_FORMAT_R8G8B8A8_UNORM &&
